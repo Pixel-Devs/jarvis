@@ -33,6 +33,7 @@ type Result struct {
 	Text       string
 	Model      string
 	Iterations int
+	Usage      gateway.Usage
 }
 
 // Orchestrator coordinates LLM calls, tool execution, and safety guards.
@@ -71,6 +72,8 @@ func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string)
 	}
 
 	breaker := o.guard.NewTraceBreaker(traceID)
+	var totalUsage gateway.Usage
+	lastModel := o.model
 
 	for {
 		resp, err := o.llm.Chat(ctx, traceID, gateway.ChatRequest{
@@ -79,40 +82,48 @@ func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string)
 			Tools:    toolDefs,
 		})
 		if err != nil {
-			return Result{}, err
+			return Result{Model: lastModel, Iterations: breaker.Count(), Usage: totalUsage}, err
+		}
+
+		totalUsage.PromptTokens += resp.Usage.PromptTokens
+		totalUsage.CompletionTokens += resp.Usage.CompletionTokens
+		if resp.Usage.TotalTokens > 0 {
+			totalUsage.TotalTokens += resp.Usage.TotalTokens
+		} else {
+			totalUsage.TotalTokens += resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+		}
+		if resp.Model != "" {
+			lastModel = resp.Model
 		}
 
 		msg := resp.Choices[0].Message
-		respModel := resp.Model
-		if respModel == "" {
-			respModel = o.model
-		}
 
 		if len(msg.ToolCalls) == 0 {
 			return Result{
 				Text:       stripThinking(msg.Content),
-				Model:      respModel,
+				Model:      lastModel,
 				Iterations: breaker.Count(),
+				Usage:      totalUsage,
 			}, nil
 		}
 
 		iter, err := breaker.Next()
 		if err != nil {
 			o.logger.Warn("circuit breaker tripped", "trace_id", traceID, "iterations", iter, "error", err)
-			return Result{Model: respModel, Iterations: iter}, err
+			return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, err
 		}
 
 		messages = append(messages, msg)
 
 		if o.tools == nil {
-			return Result{Model: respModel, Iterations: iter}, fmt.Errorf("model requested tool execution without configured MCP tools")
+			return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, fmt.Errorf("model requested tool execution without configured MCP tools")
 		}
 
 		for _, tc := range msg.ToolCalls {
 			access := o.tools.Classify(tc.Function.Name)
 			if authErr := o.guard.AuthorizeTool(tc.Function.Name, access); authErr != nil {
 				o.logger.Warn("tool blocked by guard", "trace_id", traceID, "tool", tc.Function.Name, "access", access, "error", authErr)
-				return Result{Model: respModel, Iterations: iter}, authErr
+				return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, authErr
 			}
 
 			o.logger.Info("executing mcp tool", "trace_id", traceID, "tool", tc.Function.Name, "iteration", iter)

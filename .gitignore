@@ -48,6 +48,7 @@ htmlcov/
 .Python
 pip-wheel-metadata/
 .uv-cache/
+services/ml-python/src/jarvis_ml/proto/
 
 # --- TypeScript / Node / pnpm (services/integrations-ts) ---
 node_modules/
@@ -97,6 +98,8 @@ tmp/
 temp/
 *.tmp
 *.bak
+*-repo-pack.md
+jarvis-repo-pack.md
 
 # --- Editores, IDEs e Sistema Operacional ---
 .vscode/

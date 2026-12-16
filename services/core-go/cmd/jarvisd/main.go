@@ -114,18 +114,33 @@ func main() {
 			defer cancel()
 
 			res, handleErr := orch.HandleText(reqCtx, e.TraceID, text)
+			model := res.Model
+			if model == "" {
+				model = cfg.Model
+			}
 
 			var outEnv events.Envelope
 			if handleErr != nil {
-				logger.Error("failed to process input text", "trace_id", e.TraceID, "error", handleErr)
-				outEnv = events.NewResponse(e.TraceID, "", cfg.Model, res.Iterations, handleErr.Error())
+				logger.Error("failed to process input text",
+					"trace_id", e.TraceID,
+					"model", model,
+					"iterations", res.Iterations,
+					"prompt_tokens", res.Usage.PromptTokens,
+					"completion_tokens", res.Usage.CompletionTokens,
+					"total_tokens", res.Usage.TotalTokens,
+					"error", handleErr,
+				)
+				outEnv = events.NewResponse(e.TraceID, "", model, res.Iterations, handleErr.Error())
 			} else {
 				logger.Info("publishing agent response",
 					"trace_id", e.TraceID,
-					"model", res.Model,
+					"model", model,
 					"iterations", res.Iterations,
+					"prompt_tokens", res.Usage.PromptTokens,
+					"completion_tokens", res.Usage.CompletionTokens,
+					"total_tokens", res.Usage.TotalTokens,
 				)
-				outEnv = events.NewResponse(e.TraceID, res.Text, res.Model, res.Iterations, "")
+				outEnv = events.NewResponse(e.TraceID, res.Text, model, res.Iterations, "")
 			}
 
 			payload, marshalErr := json.Marshal(outEnv)

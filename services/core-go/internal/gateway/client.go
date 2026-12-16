@@ -45,6 +45,14 @@ type ChatResponse struct {
 	ID      string   `json:"id"`
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
+	Usage   Usage    `json:"usage,omitempty"`
+}
+
+// Usage reports token consumption returned by OpenAI-compatible gateways.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 // Choice represents one completion candidate.

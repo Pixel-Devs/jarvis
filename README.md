@@ -15,7 +15,7 @@ Jarvis is a **local-first, event-driven personal AI assistant** built as a polyg
 
 - **Control & Text Plane ([events.schema.json](contracts/schemas/events.schema.json)):** NATS Pub/Sub + JetStream carries JSON envelopes with mandatory UUIDv7 `trace_id` propagation across all services. Raw audio never touches NATS.
 - **Audio Plane ([audio.proto](contracts/proto/audio.proto)):** gRPC streaming carries raw 16-bit PCM audio between `edge-rust` (host) and `ml-python` (Docker) for both STT (`TranscribeStream`) and TTS playback (`StreamAudio`).
-- **LLM Gateway:** `core-go` never calls LLM provider APIs directly; all inference routes through a self-hosted LiteLLM **AI Gateway** with budget caps and local-first routing.
+- **LLM Gateway:** `core-go` never calls LLM provider APIs directly; all inference routes through a self-hosted LiteLLM **AI Gateway** (`http://ai-gateway:4000/v1`) with a `$5.00 / 30d` budget cap (`infra/gateway/config.yaml`). By default (**Hybrid Mode**), `jarvis-fast` uses **Gemini Flash** (`gemini/gemini-3.5-flash-lite` via `GEMINI_API_KEY`) with automatic fallback to `jarvis-local` (**Ollama** `ollama_chat/qwen3:4b`).
 
 ```mermaid
 flowchart LR
@@ -32,9 +32,9 @@ flowchart LR
         CG["core-go (Orchestrator, mcp-go, Circuit Breaker)"]
         MCP["Read-Only MCP Server (MVP: docs/)"]
         MLP["ml-python (faster-whisper STT, Piper/Kokoro TTS)"]
-        GW["ai-gateway (LiteLLM Proxy + Budget Cap)"]
-        OL["Ollama (qwen3:4b Local Tier 1)"]
-        CL["Cloud LLMs (Optional Tier 2/3)"]
+        GW["ai-gateway (LiteLLM Proxy + $5/30d Cap)"]
+        CL["Gemini Flash (jarvis-fast Default)"]
+        OL["Ollama qwen3:4b (jarvis-local Fallback / Offline)"]
         MEM["ai-memory (Git-versioned Engineering Wiki)"]
     end
 
@@ -47,8 +47,8 @@ flowchart LR
     NATS <--> CG
     CG <--> MCP
     CG -- "OpenAI-compatible /v1" --> GW
-    GW -- "Default (MVP)" --> OL
-    GW -. "Optional Cloud" .-> CL
+    GW -- "jarvis-fast (Hybrid Default)" --> CL
+    GW -. "jarvis-local (Fallback / Offline)" .-> OL
     MEM -. "ADRs & Handoffs" .- CG
 ```
 
@@ -69,8 +69,8 @@ flowchart LR
 | Tier | Engine | Cost | Role |
 | :--- | :--- | :--- | :--- |
 | **Tier 0** | Deterministic Go + Semantic Cache (V2) | `$0` | Exact command matching in Go and `messkan/prompt-cache` (V2). |
-| **Tier 1** | Local **Ollama** (`qwen3:4b` / `8b`) | `$0` | **Default in MVP local-only mode**, webhook triage, and automatic cloud fallback. |
-| **Tier 2** | **Gemini Flash** (via LiteLLM) | Low / Free Tier | Daily voice conversations and simple MCP tool calling. |
+| **Tier 1** | Local **Ollama** (`jarvis-local`: `ollama_chat/qwen3:4b`) | `$0` | Automatic cloud fallback, 100% offline mode, and webhook triage. |
+| **Tier 2** | **Gemini Flash** (`jarvis-fast`: `gemini/gemini-3.5-flash-lite`) | Low / Free Tier | **Current MVP hybrid default** for daily voice/text conversations and simple MCP tool calling. |
 | **Tier 3** | **Gemini Pro / Claude Sonnet** | On Escalation | Complex planning with automatic `prompt-refiner` when lower tiers fail. |
 
 #### Safety & Governance
@@ -81,7 +81,7 @@ flowchart LR
 - **Zero Direct LLM Calls:** All model requests go through `http://ai-gateway:4000/v1` with a `$5.00 / 30d` budget cap in `infra/gateway/config.yaml`.
 - **End-to-End Traceability:** Every NATS message and gRPC stream carries a UUIDv7 `trace_id`.
 
-### Quickstart (100% Local MVP Mode)
+### Quickstart (Hybrid Default & 100% Offline MVP)
 
 #### Prerequisites
 
@@ -89,11 +89,14 @@ flowchart LR
 - **[just](https://github.com/casey/just)** command runner
 - **Rust toolchain** (`cargo`) + ALSA headers (`libasound2-dev` on Debian/Ubuntu or `alsa-lib` + `pkgconf` on Arch) for running `edge-rust` natively on the host
 
-#### Setup & Run
+#### Setup & Run (Hybrid Mode — Current Default)
 
-1. Create your local `.env` (no cloud API key is required for local Ollama mode):
+In Hybrid Mode (`infra/gateway/config.yaml`), `core-go` requests `jarvis-fast` (`gemini/gemini-3.5-flash-lite` via `GEMINI_API_KEY`) with a `$5.00 / 30d` budget cap and automatic fallback to `jarvis-local` (`ollama_chat/qwen3:4b`):
+
+1. Create your local `.env` and set your Gemini API key:
    ```bash
    cp .env.example .env
+   # Edit .env and uncomment/set GEMINI_API_KEY=...
    ```
 
 2. Start the base infrastructure (`NATS`, `ai-memory`, `Ollama`, and `ai-gateway`):
@@ -101,7 +104,7 @@ flowchart LR
    just infra-up
    ```
 
-3. Pull the local Tier 1 model (`qwen3:4b`) into Ollama:
+3. Pull the local Tier 1 model (`qwen3:4b`) into Ollama (required for fallback and offline mode):
    ```bash
    just pull-local-model
    ```
@@ -120,6 +123,12 @@ flowchart LR
    ```bash
    just down
    ```
+
+#### Running in 100% Offline Mode (No API Key)
+
+You can run Jarvis completely offline using only local Ollama (`qwen3:4b`) in two ways:
+- **Direct local routing (recommended for offline):** Set `AI_MODEL=jarvis-local` in `core-go`'s environment (for example via `infra/docker-compose.override.yml`) so `core-go` skips cloud calls entirely and targets `jarvis-local` directly.
+- **Automatic fallback:** Leave `GEMINI_API_KEY` unset/commented in `.env`; LiteLLM will automatically fall back from `jarvis-fast` to `jarvis-local` on Ollama.
 
 ### Roadmap
 
@@ -161,7 +170,7 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
 
 - **Plano de Controle e Texto ([events.schema.json](contracts/schemas/events.schema.json)):** NATS Pub/Sub + JetStream trafega envelopes JSON com `trace_id` (UUIDv7) obrigatório em todos os serviços. Áudio bruto nunca trafega no NATS.
 - **Plano de Áudio ([audio.proto](contracts/proto/audio.proto)):** Streaming gRPC trafega áudio PCM 16-bit entre `edge-rust` (host) e `ml-python` (Docker), tanto para STT (`TranscribeStream`) quanto para reprodução TTS (`StreamAudio`).
-- **AI Gateway:** o `core-go` nunca chama APIs de LLM diretamente; todo tráfego passa pelo **AI Gateway** self-hosted (LiteLLM) com teto de orçamento e roteamento *local-first*.
+- **AI Gateway:** o `core-go` nunca chama APIs de LLM diretamente; todo tráfego passa pelo **AI Gateway** self-hosted (LiteLLM em `http://ai-gateway:4000/v1`) com teto de `$5.00 / 30d` (`infra/gateway/config.yaml`). Por padrão (**Modo Híbrido**), `jarvis-fast` usa **Gemini Flash** (`gemini/gemini-3.5-flash-lite` via `GEMINI_API_KEY`) com *fallback* automático para `jarvis-local` (**Ollama** `ollama_chat/qwen3:4b`).
 
 ### Divisão dos Serviços Poliglotas
 
@@ -178,8 +187,8 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
 | Nível | Motor | Custo | Papel |
 | :--- | :--- | :--- | :--- |
 | **Nível 0** | Go determinístico + Cache Semântico (V2) | `R$ 0` | Comandos exatos tratados em Go e `messkan/prompt-cache` (V2). |
-| **Nível 1** | **Ollama local** (`qwen3:4b` / `8b`) | `R$ 0` | **Padrão no modo 100% local do MVP**, triagem de webhooks e fallback automático da nuvem. |
-| **Nível 2** | **Gemini Flash** (via LiteLLM) | Baixo custo / Free Tier | Conversas por voz no dia a dia e *tool calling* simples via MCP. |
+| **Nível 1** | **Ollama local** (`jarvis-local`: `ollama_chat/qwen3:4b`) | `R$ 0` | Fallback automático da nuvem, modo 100% offline e triagem de webhooks. |
+| **Nível 2** | **Gemini Flash** (`jarvis-fast`: `gemini/gemini-3.5-flash-lite`) | Baixo custo / Free Tier | **Padrão atual no modo híbrido do MVP** para conversas por voz/texto e *tool calling* simples via MCP. |
 | **Nível 3** | **Gemini Pro / Claude Sonnet** | Sob escalonamento | Planejamento complexo com `prompt-refiner` automático quando os níveis inferiores falharem. |
 
 - **Trava Somente-Leitura no MVP:** `core-go` impõe `JARVIS_MODE=read_only` com 1 servidor MCP somente-leitura (restrito a `docs/`).
@@ -188,7 +197,7 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
 - **Zero Chamadas Diretas a LLMs:** toda requisição passa por `http://ai-gateway:4000/v1` com teto de `$5.00 / 30d` em `infra/gateway/config.yaml`.
 - **Rastreabilidade Ponta a Ponta:** todo evento NATS e stream gRPC carrega um `trace_id` UUIDv7.
 
-### Início Rápido (Modo MVP 100% Local)
+### Início Rápido (Modo Híbrido Padrão e Modo 100% Offline)
 
 #### Pré-requisitos
 
@@ -196,11 +205,14 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
 - **[just](https://github.com/casey/just)**
 - **Toolchain Rust** (`cargo`) + headers ALSA (`alsa-lib` e `pkgconf` no Arch, ou `libasound2-dev` e `pkg-config` no Debian/Ubuntu) para rodar o `edge-rust` nativamente no host
 
-#### Passo a Passo
+#### Passo a Passo (Modo Híbrido — Padrão Atual)
 
-1. Crie seu `.env` local (nenhuma chave de nuvem é necessária no modo Ollama local):
+No Modo Híbrido (`infra/gateway/config.yaml`), o `core-go` usa `jarvis-fast` (`gemini/gemini-3.5-flash-lite` via `GEMINI_API_KEY`) com teto de `$5.00 / 30d` e *fallback* automático para `jarvis-local` (`ollama_chat/qwen3:4b`):
+
+1. Crie seu `.env` local e configure sua chave da API do Gemini:
    ```bash
    cp .env.example .env
+   # Edite o .env e descomente/defina GEMINI_API_KEY=...
    ```
 
 2. Suba a infraestrutura base (`NATS`, `ai-memory`, `Ollama` e `ai-gateway`):
@@ -208,7 +220,7 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
    just infra-up
    ```
 
-3. Baixe o modelo local de Nível 1 (`qwen3:4b`) no Ollama:
+3. Baixe o modelo local de Nível 1 (`qwen3:4b`) no Ollama (necessário para o fallback e para o modo offline):
    ```bash
    just pull-local-model
    ```
@@ -227,6 +239,12 @@ O **Jarvis** é um **assistente pessoal de IA via terminal, *local-first* e orie
    ```bash
    just down
    ```
+
+#### Rodando em Modo 100% Offline (Sem API Key)
+
+Você pode rodar o Jarvis totalmente offline usando apenas o Ollama local (`qwen3:4b`) de duas formas:
+- **Roteamento local direto (recomendado para offline):** Defina `AI_MODEL=jarvis-local` no ambiente do `core-go` (por exemplo via `infra/docker-compose.override.yml`) para que o `core-go` evite chamadas em nuvem e aponte diretamente para `jarvis-local`.
+- **Fallback automático:** Deixe `GEMINI_API_KEY` comentada/vazia no `.env`; o LiteLLM fará o *fallback* automático de `jarvis-fast` para `jarvis-local` no Ollama.
 
 ### Roadmap
 

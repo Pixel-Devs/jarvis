@@ -76,10 +76,12 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Check edge-rust
+      - name: Check and test edge-rust
         if: steps.check.outputs.exists == 'true'
         working-directory: services/edge-rust
-        run: cargo check --all-targets
+        run: |
+          cargo check --all-targets
+          cargo test
 
       - name: Skip edge-rust (not initialized yet)
         if: steps.check.outputs.exists != 'true'
@@ -109,6 +111,26 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         working-directory: services/ml-python
         run: uvx ruff check .
+
+      - name: Sync dependencies and generate gRPC stubs
+        if: steps.check.outputs.exists == 'true'
+        working-directory: services/ml-python
+        run: |
+          uv sync
+          mkdir -p src/jarvis_ml/proto
+          touch src/jarvis_ml/proto/__init__.py
+          uv run python -m grpc_tools.protoc \
+            -I../../contracts/proto \
+            --python_out=src/jarvis_ml/proto \
+            --grpc_python_out=src/jarvis_ml/proto \
+            ../../contracts/proto/audio.proto
+          sed -i 's/^import audio_pb2 as audio__pb2$/from jarvis_ml.proto import audio_pb2 as audio__pb2/' \
+            src/jarvis_ml/proto/audio_pb2_grpc.py
+
+      - name: Test ml-python with pytest
+        if: steps.check.outputs.exists == 'true'
+        working-directory: services/ml-python
+        run: uv run pytest -v
 
       - name: Skip ml-python (not initialized yet)
         if: steps.check.outputs.exists != 'true'

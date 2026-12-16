@@ -10,15 +10,19 @@ import (
 
 type stubLLM struct {
 	responses []gateway.ChatResponse
+	errs      []error
 	calls     int
 }
 
 func (s *stubLLM) Chat(_ context.Context, _ string, _ gateway.ChatRequest) (gateway.ChatResponse, error) {
 	idx := s.calls
+	s.calls++
+	if idx < len(s.errs) && s.errs[idx] != nil {
+		return gateway.ChatResponse{}, s.errs[idx]
+	}
 	if idx >= len(s.responses) {
 		idx = len(s.responses) - 1
 	}
-	s.calls++
 	return s.responses[idx], nil
 }
 
@@ -102,6 +106,7 @@ func TestOrchestrator_HandleText_ReadOnlyBlocksBeforeExecute(t *testing.T) {
 func TestOrchestrator_HandleText_CircuitBreakerTrips(t *testing.T) {
 	toolResp := gateway.ChatResponse{
 		Model: "jarvis-fast",
+		Usage: gateway.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 		Choices: []gateway.Choice{
 			{
 				Message: gateway.Message{
@@ -122,12 +127,119 @@ func TestOrchestrator_HandleText_CircuitBreakerTrips(t *testing.T) {
 	tools := &stubTools{access: ToolReadOnly}
 	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
 
-	_, err := orch.HandleText(context.Background(), "trace-loop", "Loop forever")
+	res, err := orch.HandleText(context.Background(), "trace-loop", "Loop forever")
 	if !errors.Is(err, ErrCircuitBreakerOpen) {
 		t.Fatalf("expected ErrCircuitBreakerOpen, got %v", err)
 	}
 	if tools.executed != 6 {
 		t.Fatalf("expected 6 tool executions before trip, got %d", tools.executed)
+	}
+	// 6 tool-calling turns + 1 final turn that trips the circuit breaker = 7 LLM calls.
+	if res.Usage.PromptTokens != 70 || res.Usage.CompletionTokens != 35 || res.Usage.TotalTokens != 105 {
+		t.Fatalf("expected accumulated partial usage (70/35/105), got %+v", res.Usage)
+	}
+}
+
+func TestOrchestrator_HandleText_AccumulatesUsageAcrossToolIterations(t *testing.T) {
+	toolCall := func(id string) []gateway.ToolCall {
+		return []gateway.ToolCall{
+			{
+				ID:       id,
+				Type:     "function",
+				Function: gateway.ToolFunction{Name: "read_doc", Arguments: `{"path":"ARCHITECTURE.md"}`},
+			},
+		}
+	}
+
+	llm := &stubLLM{
+		responses: []gateway.ChatResponse{
+			{
+				Model: "gemini/gemini-3.5-flash-lite",
+				Usage: gateway.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", ToolCalls: toolCall("call-1")}},
+				},
+			},
+			{
+				Model: "gemini/gemini-3.5-flash-lite",
+				// TotalTokens omitted (0) to verify fallback sum PromptTokens + CompletionTokens.
+				Usage: gateway.Usage{PromptTokens: 150, CompletionTokens: 30},
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", ToolCalls: toolCall("call-2")}},
+				},
+			},
+			{
+				Model: "gemini/gemini-3.5-flash-lite",
+				Usage: gateway.Usage{PromptTokens: 200, CompletionTokens: 50, TotalTokens: 250},
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", Content: "Done!"}},
+				},
+			},
+		},
+	}
+
+	tools := &stubTools{access: ToolReadOnly}
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+
+	res, err := orch.HandleText(context.Background(), "trace-usage-1", "Summarize docs")
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if res.Text != "Done!" {
+		t.Fatalf("unexpected text: %q", res.Text)
+	}
+	if res.Model != "gemini/gemini-3.5-flash-lite" {
+		t.Fatalf("unexpected model: %q", res.Model)
+	}
+	if res.Iterations != 2 {
+		t.Fatalf("expected 2 iterations, got %d", res.Iterations)
+	}
+	if res.Usage.PromptTokens != 450 || res.Usage.CompletionTokens != 100 || res.Usage.TotalTokens != 550 {
+		t.Fatalf("unexpected accumulated usage: %+v", res.Usage)
+	}
+}
+
+func TestOrchestrator_HandleText_PartialUsageOnMidLoopError(t *testing.T) {
+	gatewayErr := errors.New("gateway timeout")
+	llm := &stubLLM{
+		responses: []gateway.ChatResponse{
+			{
+				Model: "ollama_chat/qwen3:4b",
+				Usage: gateway.Usage{PromptTokens: 80, CompletionTokens: 15, TotalTokens: 95},
+				Choices: []gateway.Choice{
+					{
+						Message: gateway.Message{
+							Role: "assistant",
+							ToolCalls: []gateway.ToolCall{
+								{
+									ID:       "call-1",
+									Type:     "function",
+									Function: gateway.ToolFunction{Name: "read_doc", Arguments: `{}`},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		errs: []error{nil, gatewayErr},
+	}
+
+	tools := &stubTools{access: ToolReadOnly}
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+
+	res, err := orch.HandleText(context.Background(), "trace-partial", "Check docs")
+	if !errors.Is(err, gatewayErr) {
+		t.Fatalf("expected gatewayErr, got %v", err)
+	}
+	if res.Model != "ollama_chat/qwen3:4b" {
+		t.Fatalf("expected effective model ollama_chat/qwen3:4b, got %q", res.Model)
+	}
+	if res.Iterations != 1 {
+		t.Fatalf("expected 1 completed iteration, got %d", res.Iterations)
+	}
+	if res.Usage.PromptTokens != 80 || res.Usage.CompletionTokens != 15 || res.Usage.TotalTokens != 95 {
+		t.Fatalf("expected partial usage (80/15/95), got %+v", res.Usage)
 	}
 }
 
