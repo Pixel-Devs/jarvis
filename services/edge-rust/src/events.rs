@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 pub const SUBJECT_INPUT_TEXT: &str = "jarvis.input.text";
 pub const SUBJECT_AGENT_RESPONSE: &str = "jarvis.agent.response";
+pub const SUBJECT_AGENT_CONFIRM: &str = "jarvis.agent.confirm";
+pub const SUBJECT_AGENT_CONFIRM_REPLY: &str = "jarvis.agent.confirm.reply";
 pub const SUBJECT_AUDIO_PLAY: &str = "jarvis.audio.play";
 pub const SUBJECT_SYS_STATE_EDGE: &str = "jarvis.sys.state.edge-rust";
 pub const SUBJECT_SYS_STATE_ALL: &str = "jarvis.sys.state.>";
@@ -59,6 +61,120 @@ impl Envelope {
     pub fn new_state(status: &str) -> Self {
         Self::new_state_heartbeat(status, 0, "cli")
     }
+
+    pub fn new_confirm_reply(
+        trace_id: &str,
+        confirm_id: &str,
+        decision: ConfirmDecision,
+        reason: Option<&str>,
+    ) -> Self {
+        let mut payload = Map::new();
+        payload.insert(
+            "confirm_id".to_string(),
+            Value::String(confirm_id.to_string()),
+        );
+        payload.insert(
+            "decision".to_string(),
+            Value::String(decision.as_str().to_string()),
+        );
+        if let Some(r) = reason {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                payload.insert("reason".to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+        Self {
+            trace_id: trace_id.to_string(),
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            source: "edge-rust/tui".to_string(),
+            priority: Priority::High,
+            payload,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmDecision {
+    Approve,
+    Deny,
+}
+
+impl ConfirmDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfirmDecision::Approve => "approve",
+            ConfirmDecision::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    pub trace_id: String,
+    pub confirm_id: String,
+    pub tool: String,
+    pub access: String,
+    pub arguments_pretty: String,
+    pub timeout_sec: u64,
+    pub summary: String,
+}
+
+pub fn parse_agent_confirm(bytes: &[u8]) -> Result<ConfirmRequest, String> {
+    let env: Envelope = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid agent.confirm JSON: {err}"))?;
+
+    let confirm_id = env
+        .payload
+        .get("confirm_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "agent.confirm missing payload.confirm_id".to_string())?
+        .to_string();
+
+    let tool = env
+        .payload
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "agent.confirm missing payload.tool".to_string())?
+        .to_string();
+
+    let access = env
+        .payload
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("destructive")
+        .to_string();
+
+    let arguments_pretty = match env.payload.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+        None => "{}".to_string(),
+    };
+
+    let timeout_sec = env
+        .payload
+        .get("timeout_sec")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .unwrap_or(30);
+
+    let summary = env
+        .payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    Ok(ConfirmRequest {
+        trace_id: env.trace_id,
+        confirm_id,
+        tool,
+        access,
+        arguments_pretty,
+        timeout_sec,
+        summary,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,5 +465,51 @@ mod tests {
         assert_eq!(hb.uptime_sec, 30);
         assert_eq!(hb.model.as_deref(), Some("jarvis-fast"));
         assert_eq!(hb.mode.as_deref(), Some("read_only"));
+    }
+
+    #[test]
+    fn parse_confirm_and_build_reply_preserves_trace_id() {
+        let confirm_raw = br#"{
+            "trace_id": "019af000-0000-7000-8000-000000000099",
+            "timestamp": "2026-12-15T23:55:00Z",
+            "source": "core-go/guard",
+            "priority": "high",
+            "payload": {
+                "confirm_id": "019af000-0000-7000-8000-000000000100",
+                "tool": "create_note",
+                "access": "write",
+                "arguments": {"path": "todo.md", "content": "buy milk"},
+                "timeout_sec": 30,
+                "summary": "Create todo.md"
+            }
+        }"#;
+
+        let req = parse_agent_confirm(confirm_raw).expect("parse confirm request");
+        assert_eq!(req.trace_id, "019af000-0000-7000-8000-000000000099");
+        assert_eq!(req.confirm_id, "019af000-0000-7000-8000-000000000100");
+        assert_eq!(req.tool, "create_note");
+        assert_eq!(req.access, "write");
+        assert_eq!(req.timeout_sec, 30);
+        assert!(req.arguments_pretty.contains("todo.md"));
+
+        let reply = Envelope::new_confirm_reply(
+            &req.trace_id,
+            &req.confirm_id,
+            ConfirmDecision::Approve,
+            Some("approved via TUI"),
+        );
+        let serialized = serde_json::to_vec(&reply).expect("serialize reply");
+        let round_trip: Envelope =
+            serde_json::from_slice(&serialized).expect("deserialize reply");
+        assert_eq!(round_trip.trace_id, req.trace_id);
+        assert_eq!(round_trip.priority, Priority::High);
+        assert_eq!(
+            round_trip.payload.get("confirm_id").and_then(Value::as_str),
+            Some("019af000-0000-7000-8000-000000000100")
+        );
+        assert_eq!(
+            round_trip.payload.get("decision").and_then(Value::as_str),
+            Some("approve")
+        );
     }
 }
