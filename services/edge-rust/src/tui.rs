@@ -532,6 +532,13 @@ fn toggle_ptt(
     }
 }
 
+fn short_trace_id(trace_id: &str) -> &str {
+    match trace_id.char_indices().rev().nth(7) {
+        Some((idx, _)) => &trace_id[idx..],
+        None => trace_id,
+    }
+}
+
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -568,7 +575,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
 
     let mut lines: Vec<Line<'_>> = Vec::new();
     for entry in &app.entries {
-        let short_trace = &entry.trace_id[..entry.trace_id.len().min(8)];
+        let short_trace = short_trace_id(&entry.trace_id);
         let header_style = if entry.role == "you" {
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
         } else if entry.error.is_some() {
@@ -620,4 +627,33 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let input_widget = Paragraph::new(format!("> {}", app.input))
         .block(Block::default().borders(Borders::ALL).title(input_title));
     f.render_widget(input_widget, chunks[2]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_trace_id_uses_trailing_random_uuidv7_chars() {
+        let id1 = Uuid::now_v7().to_string();
+        let id2 = Uuid::now_v7().to_string();
+
+        let s1 = short_trace_id(&id1);
+        let s2 = short_trace_id(&id2);
+
+        assert_eq!(s1.chars().count(), 8);
+        assert_eq!(s2.chars().count(), 8);
+        assert_eq!(s1, &id1[id1.len() - 8..]);
+        assert_eq!(s2, &id2[id2.len() - 8..]);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn short_trace_id_handles_short_and_utf8_strings() {
+        assert_eq!(short_trace_id(""), "");
+        assert_eq!(short_trace_id("abc"), "abc");
+        assert_eq!(short_trace_id("1234567"), "1234567");
+        assert_eq!(short_trace_id("12345678"), "12345678");
+        assert_eq!(short_trace_id("áéíóú12345678"), "12345678");
+    }
 }
