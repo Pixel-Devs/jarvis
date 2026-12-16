@@ -163,3 +163,48 @@ func TestNewSysState_RoundTrip(t *testing.T) {
 		t.Fatalf("expected uptime_sec=42, got %v", decoded.Payload["uptime_sec"])
 	}
 }
+
+func TestConfirmRequestAndReply_RoundTrip(t *testing.T) {
+	reqEnv := NewConfirmRequest("019af000-0000-7000-8000-000000000099", ConfirmRequestPayload{
+		ConfirmID:  "019af000-0000-7000-8000-000000000100",
+		Tool:       "create_note",
+		Access:     "write",
+		Arguments:  map[string]any{"path": "todo.md", "content": "hi"},
+		TimeoutSec: 30,
+		Summary:    "Create note todo.md",
+	})
+	reqBytes, err := json.Marshal(reqEnv)
+	if err != nil {
+		t.Fatalf("marshal confirm request: %v", err)
+	}
+	decodedReq, err := DecodeAndValidate(reqBytes)
+	if err != nil {
+		t.Fatalf("decode confirm request: %v", err)
+	}
+	if decodedReq.Priority != PriorityHigh || decodedReq.Payload["tool"] != "create_note" {
+		t.Fatalf("unexpected confirm request: %+v", decodedReq)
+	}
+
+	replyEnv := NewEnvelope("019af000-0000-7000-8000-000000000099", "edge-rust/tui", PriorityHigh, map[string]any{
+		"confirm_id": "019af000-0000-7000-8000-000000000100",
+		"decision":   "approve",
+		"reason":     "user pressed y",
+	})
+	replyBytes, _ := json.Marshal(replyEnv)
+	parsed, err := ParseConfirmReply(replyBytes)
+	if err != nil {
+		t.Fatalf("ParseConfirmReply failed: %v", err)
+	}
+	if parsed.ConfirmID != "019af000-0000-7000-8000-000000000100" || parsed.Decision != "approve" {
+		t.Fatalf("unexpected parsed reply: %+v", parsed)
+	}
+
+	badReply := NewEnvelope("trace-1", "edge-rust/tui", PriorityHigh, map[string]any{
+		"confirm_id": "c1",
+		"decision":   "maybe",
+	})
+	badBytes, _ := json.Marshal(badReply)
+	if _, err := ParseConfirmReply(badBytes); err == nil {
+		t.Fatal("expected ParseConfirmReply to reject invalid decision")
+	}
+}

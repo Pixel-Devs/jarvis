@@ -16,7 +16,9 @@ const (
 
 var (
 	ErrReadOnlyMode         = errors.New("tool blocked: JARVIS_MODE=read_only forbids non-read-only tools")
-	ErrConfirmationRequired = errors.New("tool blocked: destructive action requires explicit confirmation via jarvis.agent.confirm")
+	ErrConfirmationRequired = errors.New("tool blocked: action requires explicit confirmation via jarvis.agent.confirm")
+	ErrConfirmationDenied   = errors.New("tool blocked: confirmation denied by user")
+	ErrConfirmationTimeout  = errors.New("tool blocked: confirmation timed out")
 	ErrCircuitBreakerOpen   = errors.New("circuit breaker tripped: MAX_TOOL_ITERATIONS exceeded for trace_id")
 )
 
@@ -34,12 +36,25 @@ func NewGuard(mode string, maxToolIterations int) *Guard {
 	}
 }
 
-// AuthorizeTool verifies whether a tool with the given access level can run.
-func (g *Guard) AuthorizeTool(toolName string, access ToolAccess) error {
+// RequiresConfirmation determines whether a tool is allowed to execute directly,
+// requires explicit human approval via jarvis.agent.confirm, or is strictly forbidden.
+func (g *Guard) RequiresConfirmation(toolName string, access ToolAccess) (bool, error) {
 	if g.mode == "read_only" && access != ToolReadOnly {
-		return fmt.Errorf("%w (%s)", ErrReadOnlyMode, toolName)
+		return false, fmt.Errorf("%w (%s)", ErrReadOnlyMode, toolName)
 	}
-	if access == ToolDestructive {
+	if access == ToolReadOnly {
+		return false, nil
+	}
+	return true, nil
+}
+
+// AuthorizeTool verifies whether a tool with the given access level can run directly without an Approval Gate.
+func (g *Guard) AuthorizeTool(toolName string, access ToolAccess) error {
+	needsConfirm, err := g.RequiresConfirmation(toolName, access)
+	if err != nil {
+		return err
+	}
+	if needsConfirm {
 		return fmt.Errorf("%w (%s)", ErrConfirmationRequired, toolName)
 	}
 	return nil

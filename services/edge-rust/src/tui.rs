@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,9 @@ use uuid::Uuid;
 use crate::audio::{RecordingSession, TARGET_SAMPLE_RATE};
 use crate::audio_queue::AudioPlayerHandle;
 use crate::events::{
-    parse_agent_response, parse_sys_state, Envelope, SUBJECT_AGENT_RESPONSE, SUBJECT_INPUT_TEXT,
-    SUBJECT_SYS_STATE_ALL,
+    parse_agent_confirm, parse_agent_response, parse_sys_state, ConfirmDecision, ConfirmRequest,
+    Envelope, SUBJECT_AGENT_CONFIRM, SUBJECT_AGENT_CONFIRM_REPLY, SUBJECT_AGENT_RESPONSE,
+    SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_ALL,
 };
 use crate::grpc_client;
 use crate::AudioPlayEvent;
@@ -35,6 +36,7 @@ enum ActivityState {
     Thinking,
     Streaming,
     Speaking,
+    AwaitingApproval,
 }
 
 impl ActivityState {
@@ -45,6 +47,7 @@ impl ActivityState {
             ActivityState::Thinking => "[thinking]",
             ActivityState::Streaming => "[streaming]",
             ActivityState::Speaking => "[speaking]",
+            ActivityState::AwaitingApproval => "[approval]",
         }
     }
 
@@ -55,6 +58,7 @@ impl ActivityState {
             ActivityState::Thinking => Color::Yellow,
             ActivityState::Streaming => Color::Cyan,
             ActivityState::Speaking => Color::Green,
+            ActivityState::AwaitingApproval => Color::Magenta,
         }
     }
 }
@@ -145,6 +149,7 @@ struct TuiApp {
     activity: ActivityState,
     recording: Option<RecordingSession>,
     status_note: Option<String>,
+    pending_confirms: VecDeque<(ConfirmRequest, Instant)>,
 }
 
 impl TuiApp {
@@ -161,6 +166,37 @@ impl TuiApp {
             activity: ActivityState::Idle,
             recording: None,
             status_note: None,
+            pending_confirms: VecDeque::new(),
+        }
+    }
+
+    fn push_system_note(&mut self, trace_id: String, text: String) {
+        let mut chunks = BTreeMap::new();
+        chunks.insert(0, text);
+        self.entries.push(ChatEntry {
+            trace_id,
+            role: "approval",
+            model: None,
+            chunks,
+            error: None,
+            is_final: true,
+        });
+        self.auto_scroll = true;
+    }
+
+    fn expire_stale_confirms(&mut self) {
+        while let Some((req, received_at)) = self.pending_confirms.front() {
+            if received_at.elapsed() >= Duration::from_secs(req.timeout_sec) {
+                let expired = self.pending_confirms.pop_front().map(|(r, _)| r);
+                if let Some(r) = expired {
+                    self.push_system_note(
+                        r.trace_id,
+                        format!("timed out awaiting approval for {}", r.tool),
+                    );
+                }
+            } else {
+                break;
+            }
         }
     }
 
@@ -236,7 +272,9 @@ impl TuiApp {
     }
 
     fn effective_activity(&self, is_speaking: bool) -> ActivityState {
-        if self.recording.is_some() {
+        if !self.pending_confirms.is_empty() {
+            ActivityState::AwaitingApproval
+        } else if self.recording.is_some() {
             ActivityState::Recording
         } else if is_speaking {
             ActivityState::Speaking
@@ -278,6 +316,10 @@ pub async fn run_tui(
         .subscribe(SUBJECT_AGENT_RESPONSE)
         .await
         .map_err(|e| format!("failed to subscribe to {SUBJECT_AGENT_RESPONSE}: {e}"))?;
+    let mut confirm_sub = client
+        .subscribe(SUBJECT_AGENT_CONFIRM)
+        .await
+        .map_err(|e| format!("failed to subscribe to {SUBJECT_AGENT_CONFIRM}: {e}"))?;
     let mut state_sub = client
         .subscribe(SUBJECT_SYS_STATE_ALL)
         .await
@@ -297,7 +339,9 @@ pub async fn run_tui(
             .map_err(|e| format!("terminal draw failed: {e}"))?;
 
         tokio::select! {
-            _ = render_tick.tick() => {}
+            _ = render_tick.tick() => {
+                app.expire_stale_confirms();
+            }
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(TermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
@@ -313,6 +357,20 @@ pub async fn run_tui(
                             audio_player.stop();
                             app.status_note = Some("Audio stopped".to_string());
                             continue;
+                        }
+                        if !app.pending_confirms.is_empty() && app.input.is_empty() && key.modifiers == KeyModifiers::NONE {
+                            if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                                if let Err(err) = resolve_pending_confirm(&client, &mut app, ConfirmDecision::Approve, "approved via TUI hotkey").await {
+                                    app.status_note = Some(err);
+                                }
+                                continue;
+                            }
+                            if key.code == KeyCode::Char('n') || key.code == KeyCode::Char('N') {
+                                if let Err(err) = resolve_pending_confirm(&client, &mut app, ConfirmDecision::Deny, "denied via TUI hotkey").await {
+                                    app.status_note = Some(err);
+                                }
+                                continue;
+                            }
                         }
                         match key.code {
                             KeyCode::Up => {
@@ -353,6 +411,18 @@ pub async fn run_tui(
                                     toggle_ptt(&mut app, &grpc_url, &audio_player, &internal_tx);
                                     continue;
                                 }
+                                if text == "/approve" {
+                                    if let Err(err) = resolve_pending_confirm(&client, &mut app, ConfirmDecision::Approve, "approved via /approve").await {
+                                        app.status_note = Some(err);
+                                    }
+                                    continue;
+                                }
+                                if text == "/deny" {
+                                    if let Err(err) = resolve_pending_confirm(&client, &mut app, ConfirmDecision::Deny, "denied via /deny").await {
+                                        app.status_note = Some(err);
+                                    }
+                                    continue;
+                                }
                                 if text.starts_with('/') {
                                     app.status_note = Some(format!("Unknown command: {text}"));
                                     continue;
@@ -373,6 +443,17 @@ pub async fn run_tui(
                         app.status_note = Some(format!("terminal event error: {err}"));
                     }
                     None => break,
+                }
+            }
+            maybe_confirm = confirm_sub.next() => {
+                if let Some(msg) = maybe_confirm {
+                    if let Ok(req) = parse_agent_confirm(&msg.payload) {
+                        app.status_note = Some(format!(
+                            "Approval requested for {} ({})",
+                            req.tool, req.access
+                        ));
+                        app.pending_confirms.push_back((req, Instant::now()));
+                    }
                 }
             }
             maybe_resp = resp_sub.next() => {
@@ -442,6 +523,46 @@ pub async fn run_tui(
     }
 
     drop(term_guard);
+    Ok(())
+}
+
+async fn resolve_pending_confirm(
+    client: &async_nats::Client,
+    app: &mut TuiApp,
+    decision: ConfirmDecision,
+    reason: &str,
+) -> Result<(), String> {
+    let Some((req, _)) = app.pending_confirms.pop_front() else {
+        app.status_note = Some("No pending approval gate".to_string());
+        return Ok(());
+    };
+
+    let env = Envelope::new_confirm_reply(
+        &req.trace_id,
+        &req.confirm_id,
+        decision,
+        Some(reason),
+    );
+    let payload = serde_json::to_vec(&env).map_err(|e| format!("serialize confirm reply: {e}"))?;
+
+    client
+        .publish(SUBJECT_AGENT_CONFIRM_REPLY, payload.into())
+        .await
+        .map_err(|e| format!("publish confirm reply failed: {e}"))?;
+    client
+        .flush()
+        .await
+        .map_err(|e| format!("flush confirm reply failed: {e}"))?;
+
+    let verb = match decision {
+        ConfirmDecision::Approve => "approved",
+        ConfirmDecision::Deny => "denied",
+    };
+    app.push_system_note(
+        req.trace_id,
+        format!("{verb} {} ({})", req.tool, req.access),
+    );
+    app.status_note = Some(format!("Approval {verb} for {}", req.tool));
     Ok(())
 }
 
@@ -540,17 +661,31 @@ fn short_trace_id(trace_id: &str) -> &str {
 }
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(3),
-        ])
-        .split(f.area());
+    let has_confirm = !app.pending_confirms.is_empty();
+    let chunks = if has_confirm {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(7),
+                Constraint::Length(3),
+            ])
+            .split(f.area())
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(3),
+            ])
+            .split(f.area())
+    };
 
     let (core_lbl, core_col) = app.service_badge("core-go");
     let (ml_lbl, ml_col) = app.service_badge("ml-python");
+    let (int_lbl, int_col) = app.service_badge("integrations-ts");
     let (edge_lbl, edge_col) = app.service_badge("edge-rust");
     let activity = app.effective_activity(is_speaking);
 
@@ -561,6 +696,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         Span::styled("ml-python:", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(ml_lbl, Style::default().fg(ml_col)),
         Span::raw(" | "),
+        Span::styled("integrations-ts:", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(int_lbl, Style::default().fg(int_col)),
+        Span::raw(" | "),
         Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(edge_lbl, Style::default().fg(edge_col)),
         Span::raw(format!(
@@ -570,7 +708,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     ]);
 
     let status_widget = Paragraph::new(status_line)
-        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.1 Status "));
+        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.2 Status "));
     f.render_widget(status_widget, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -578,6 +716,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         let short_trace = short_trace_id(&entry.trace_id);
         let header_style = if entry.role == "you" {
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else if entry.role == "approval" {
+            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
         } else if entry.error.is_some() {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
         } else {
@@ -619,6 +759,54 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         .scroll((app.scroll_offset, 0));
     f.render_widget(conv_widget, chunks[1]);
 
+    let input_chunk = if let Some((req, received_at)) = app.pending_confirms.front() {
+        let remaining = req
+            .timeout_sec
+            .saturating_sub(received_at.elapsed().as_secs());
+        let short_trace = short_trace_id(&req.trace_id);
+        let compact_args = req
+            .arguments_pretty
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let confirm_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" Tool: {} ({}) ", req.tool, req.access),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("| trace={short_trace} | expires in {remaining}s")),
+            ]),
+            Line::from(format!(" Summary: {}", req.summary)),
+            Line::from(format!(" Args: {compact_args}")),
+            Line::from(vec![
+                Span::styled(
+                    " [y] or /approve ",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("to allow   |   "),
+                Span::styled(
+                    " [n] or /deny ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("to block"),
+            ]),
+        ];
+        let confirm_widget = Paragraph::new(confirm_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" Approval Gate (Pending Confirmation) "),
+            )
+            .wrap(Wrap { trim: false });
+        f.render_widget(confirm_widget, chunks[2]);
+        chunks[3]
+    } else {
+        chunks[2]
+    };
+
     let input_title = if let Some(note) = &app.status_note {
         format!(" Input ({note}) ")
     } else {
@@ -626,7 +814,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     };
     let input_widget = Paragraph::new(format!("> {}", app.input))
         .block(Block::default().borders(Borders::ALL).title(input_title));
-    f.render_widget(input_widget, chunks[2]);
+    f.render_widget(input_widget, input_chunk);
 }
 
 #[cfg(test)]

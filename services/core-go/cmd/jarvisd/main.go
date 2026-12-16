@@ -54,28 +54,75 @@ func main() {
 	}
 	defer nc.Close()
 
-	var toolExec agent.ToolExecutor
-	var mcpTools []string
+	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	registry := jmcp.NewRegistry()
+	defer func() { _ = registry.Close() }()
+
 	if cfg.MCPDocsBin != "" {
-		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		initCtx, initCancel := context.WithTimeout(rootCtx, 15*time.Second)
 		mcpHost, mcpErr := jmcp.NewStdioHost(initCtx, cfg.MCPDocsBin, nil, "--root", cfg.MCPDocsRoot)
 		initCancel()
 		if mcpErr != nil {
 			logger.Error("failed to initialize mcp docs host", "bin", cfg.MCPDocsBin, "docs_root", cfg.MCPDocsRoot, "error", mcpErr)
 			os.Exit(1)
 		}
-		defer func() { _ = mcpHost.Close() }()
-		toolExec = mcpHost
-		mcpTools = mcpHost.ToolNames()
-		logger.Info("mcp host initialized", "tools", mcpTools, "docs_root", cfg.MCPDocsRoot)
+		if regErr := registry.Register("mcp-docs", mcpHost); regErr != nil {
+			logger.Error("failed to register mcp docs host", "error", regErr)
+			os.Exit(1)
+		}
+		logger.Info("mcp docs host initialized", "tools", mcpHost.ToolNames(), "docs_root", cfg.MCPDocsRoot)
 	}
+
+	if cfg.MCPIntegrationsURL != "" {
+		var sseHost *jmcp.Host
+		var sseErr error
+		for attempt := 1; attempt <= 3; attempt++ {
+			initCtx, initCancel := context.WithTimeout(rootCtx, 5*time.Second)
+			sseHost, sseErr = jmcp.NewSSEHost(rootCtx, initCtx, cfg.MCPIntegrationsURL)
+			initCancel()
+			if sseErr == nil {
+				break
+			}
+			if attempt < 3 {
+				select {
+				case <-rootCtx.Done():
+					break
+				case <-time.After(1 * time.Second):
+				}
+			}
+		}
+		if sseErr != nil {
+			logger.Warn("integrations-ts mcp unavailable; continuing with graceful degradation",
+				"url", cfg.MCPIntegrationsURL,
+				"error", sseErr,
+			)
+		} else if regErr := registry.Register("integrations-ts", sseHost); regErr != nil {
+			logger.Warn("failed to register integrations-ts mcp tools", "error", regErr)
+			_ = sseHost.Close()
+		} else {
+			logger.Info("integrations-ts mcp initialized", "url", cfg.MCPIntegrationsURL, "tools", sseHost.ToolNames())
+		}
+	}
+
+	var toolExec agent.ToolExecutor
+	mcpTools := registry.ToolNames()
+	if len(mcpTools) > 0 {
+		toolExec = registry
+	}
+
+	confirmer, err := agent.NewNATSConfirmer(nc, cfg.ConfirmTimeout, logger)
+	if err != nil {
+		logger.Error("failed to initialize approval gate confirmer", "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = confirmer.Close() }()
 
 	gwClient := gateway.NewClient(cfg.AIGatewayURL, cfg.AIGatewayKey, cfg.GatewayTimeout)
 	guard := agent.NewGuard(cfg.Mode, cfg.MaxToolIterations)
-	orch := agent.NewOrchestrator(gwClient, toolExec, guard, cfg.Model, logger)
-
-	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	orch := agent.NewOrchestrator(gwClient, toolExec, guard, cfg.Model, logger).
+		WithConfirmer(confirmer)
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxConcurrentRequests)

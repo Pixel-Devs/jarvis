@@ -12,12 +12,24 @@ import (
 	"jarvis/services/core-go/internal/agent"
 )
 
-var readOnlyToolWhitelist = map[string]struct{}{
-	"list_docs": {},
-	"read_doc":  {},
+var toolAccessPolicy = map[string]agent.ToolAccess{
+	"list_docs":   agent.ToolReadOnly,
+	"read_doc":    agent.ToolReadOnly,
+	"list_notes":  agent.ToolReadOnly,
+	"read_note":   agent.ToolReadOnly,
+	"create_note": agent.ToolWrite,
+	"append_note": agent.ToolWrite,
 }
 
-// Host wraps an mcp-go stdio client and implements agent.ToolExecutor.
+// ClassifyTool enforces a fail-closed policy: unknown tools default to ToolDestructive.
+func ClassifyTool(name string) agent.ToolAccess {
+	if access, ok := toolAccessPolicy[name]; ok {
+		return access
+	}
+	return agent.ToolDestructive
+}
+
+// Host wraps an mcp-go client (stdio or SSE) and implements agent.ToolExecutor.
 type Host struct {
 	client    *client.Client
 	toolDefs  []any
@@ -30,12 +42,29 @@ func NewStdioHost(ctx context.Context, binPath string, env []string, args ...str
 	if err != nil {
 		return nil, fmt.Errorf("start stdio mcp client %q: %w", binPath, err)
 	}
+	return initMCPClient(ctx, c)
+}
 
+// NewSSEHost connects to an HTTP SSE MCP server, starts its transport using runCtx,
+// and initializes it using initCtx.
+func NewSSEHost(runCtx, initCtx context.Context, sseURL string) (*Host, error) {
+	c, err := client.NewSSEMCPClient(sseURL)
+	if err != nil {
+		return nil, fmt.Errorf("create sse mcp client %q: %w", sseURL, err)
+	}
+	if err := c.Start(runCtx); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("start sse mcp client %q: %w", sseURL, err)
+	}
+	return initMCPClient(initCtx, c)
+}
+
+func initMCPClient(ctx context.Context, c *client.Client) (*Host, error) {
 	initReq := mcptypes.InitializeRequest{}
 	initReq.Params.ProtocolVersion = mcptypes.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = mcptypes.Implementation{
 		Name:    "jarvis-core-go",
-		Version: "0.1.0",
+		Version: "0.2.0",
 	}
 
 	if _, err := c.Initialize(ctx, initReq); err != nil {
@@ -84,12 +113,9 @@ func (h *Host) ToolNames() []string {
 	return out
 }
 
-// Classify enforces a fail-closed whitelist: only known read-only tools are ToolReadOnly.
+// Classify enforces a fail-closed whitelist via ClassifyTool.
 func (h *Host) Classify(name string) agent.ToolAccess {
-	if _, ok := readOnlyToolWhitelist[name]; ok {
-		return agent.ToolReadOnly
-	}
-	return agent.ToolDestructive
+	return ClassifyTool(name)
 }
 
 // Execute invokes the named MCP tool with JSON-encoded arguments.
