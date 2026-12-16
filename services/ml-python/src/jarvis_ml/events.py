@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -49,6 +50,8 @@ def make_audio_play_envelope(
     channels: int,
     duration_ms: float,
     text: str,
+    seq: int = 0,
+    is_final: bool = True,
 ) -> bytes:
     # Metadata only: raw PCM audio never travels over NATS.
     return make_envelope(
@@ -57,6 +60,8 @@ def make_audio_play_envelope(
         priority="normal",
         payload={
             "audio_id": audio_id,
+            "seq": seq,
+            "is_final": is_final,
             "sample_rate": sample_rate,
             "channels": channels,
             "duration_ms": round(duration_ms, 2),
@@ -65,7 +70,36 @@ def make_audio_play_envelope(
     )
 
 
-def parse_agent_response(raw: bytes) -> tuple[str, str] | None:
+def make_sys_state_envelope(
+    service: str,
+    status: str,
+    uptime_sec: int,
+    metadata: dict[str, Any] | None = None,
+) -> bytes:
+    payload: dict[str, Any] = {
+        "status": status,
+        "service": service,
+        "uptime_sec": max(0, int(uptime_sec)),
+    }
+    if metadata:
+        payload.update(metadata)
+    return make_envelope(
+        trace_id=f"{service}-heartbeat",
+        source=f"{service}/worker",
+        priority="low",
+        payload=payload,
+    )
+
+
+@dataclass(frozen=True)
+class AgentResponseChunk:
+    trace_id: str
+    text: str
+    seq: int = 0
+    is_final: bool = True
+
+
+def parse_agent_response(raw: bytes) -> AgentResponseChunk | None:
     try:
         env = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -84,8 +118,25 @@ def parse_agent_response(raw: bytes) -> tuple[str, str] | None:
     if payload.get("error"):
         return None
 
+    raw_seq = payload.get("seq", 0)
+    if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 0:
+        seq = 0
+    else:
+        seq = raw_seq
+
+    raw_is_final = payload.get("is_final", True)
+    is_final = raw_is_final if isinstance(raw_is_final, bool) else True
+
     text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
+    clean_text = text.strip() if isinstance(text, str) else ""
+    if not clean_text:
+        if is_final:
+            return AgentResponseChunk(trace_id=trace_id, text="", seq=seq, is_final=True)
         return None
 
-    return trace_id, text.strip()
+    return AgentResponseChunk(
+        trace_id=trace_id,
+        text=clean_text,
+        seq=seq,
+        is_final=is_final,
+    )

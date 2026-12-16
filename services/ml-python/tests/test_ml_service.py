@@ -1,16 +1,19 @@
 import asyncio
 import json
 import logging
-
-from jarvis_ml.proto import audio_pb2
+import time
 
 from jarvis_ml.audio_store import AudioClip, AudioStore
 from jarvis_ml.events import (
+    AgentResponseChunk,
     make_audio_play_envelope,
     make_input_text_envelope,
+    make_sys_state_envelope,
     parse_agent_response,
 )
 from jarvis_ml.grpc_server import AudioPipelineServicer
+from jarvis_ml.main import TTSDispatcher
+from jarvis_ml.proto import audio_pb2
 
 
 class _StubSTT:
@@ -32,10 +35,14 @@ def test_events_round_trip_and_no_raw_pcm_in_nats():
     assert parsed_in["source"] == "ml-python/stt"
     assert parsed_in["payload"]["text"] == "hello"
 
-    raw_play = make_audio_play_envelope("trace-1", "audio-1", 22050, 1, 500.0, "Hello!")
+    raw_play = make_audio_play_envelope(
+        "trace-1", "trace-1:0", 22050, 1, 500.0, "Hello!", seq=0, is_final=False
+    )
     parsed_play = json.loads(raw_play.decode("utf-8"))
     assert "pcm_data" not in parsed_play["payload"]
-    assert parsed_play["payload"]["audio_id"] == "audio-1"
+    assert parsed_play["payload"]["audio_id"] == "trace-1:0"
+    assert parsed_play["payload"]["seq"] == 0
+    assert parsed_play["payload"]["is_final"] is False
     assert parsed_play["payload"]["sample_rate"] == 22050
 
     agent_msg = json.dumps(
@@ -47,7 +54,37 @@ def test_events_round_trip_and_no_raw_pcm_in_nats():
             "payload": {"text": "Hello!", "model": "jarvis-fast"},
         }
     ).encode("utf-8")
-    assert parse_agent_response(agent_msg) == ("trace-1", "Hello!")
+    assert parse_agent_response(agent_msg) == AgentResponseChunk("trace-1", "Hello!", 0, True)
+
+    chunk_msg = json.dumps(
+        {
+            "trace_id": "trace-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "source": "core-go/agent",
+            "priority": "normal",
+            "payload": {"text": "First sentence.", "seq": 0, "is_final": False},
+        }
+    ).encode("utf-8")
+    assert parse_agent_response(chunk_msg) == AgentResponseChunk(
+        "trace-1", "First sentence.", 0, False
+    )
+
+    empty_final_msg = json.dumps(
+        {
+            "trace_id": "trace-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "source": "core-go/agent",
+            "priority": "normal",
+            "payload": {"text": "", "seq": 2, "is_final": True},
+        }
+    ).encode("utf-8")
+    assert parse_agent_response(empty_final_msg) == AgentResponseChunk("trace-1", "", 2, True)
+
+    state_raw = make_sys_state_envelope("ml-python", "ready", 15, {"tts_engine": "piper"})
+    state_parsed = json.loads(state_raw.decode("utf-8"))
+    assert state_parsed["payload"]["service"] == "ml-python"
+    assert state_parsed["payload"]["status"] == "ready"
+    assert state_parsed["payload"]["uptime_sec"] == 15
 
     err_msg = json.dumps(
         {
@@ -114,5 +151,46 @@ def test_grpc_transcribe_and_stream_audio():
         assert len(chunks) == 2
         assert chunks[-1].is_final is True
         assert b"".join(c.pcm_data for c in chunks) == b"abcd" * 5000
+
+    asyncio.run(_run())
+
+
+class _OrderedStubTTS:
+    def synthesize(self, text: str) -> tuple[bytes, int, int, float]:
+        # Make seq=0 slower than seq=1 to verify per-trace sequential ordering.
+        if "First" in text:
+            time.sleep(0.03)
+        return f"pcm:{text}".encode(), 22050, 1, 120.0
+
+
+def test_tts_dispatcher_preserves_seq_order_and_no_pcm_in_nats():
+    async def _run():
+        store = AudioStore(max_items=32)
+        published: list[dict] = []
+
+        async def publish_audio(raw: bytes) -> None:
+            published.append(json.loads(raw.decode("utf-8")))
+
+        dispatcher = TTSDispatcher(
+            _OrderedStubTTS(),
+            store,
+            publish_audio,
+            logging.getLogger("test-tts-dispatcher"),
+        )
+
+        await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "First.", seq=0, is_final=False))
+        await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "Second.", seq=1, is_final=False))
+        await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "", seq=2, is_final=True))
+        await dispatcher.wait_idle()
+
+        assert len(published) == 2
+        assert [p["payload"]["seq"] for p in published] == [0, 1]
+        assert [p["payload"]["audio_id"] for p in published] == ["trace-seq-1:0", "trace-seq-1:1"]
+        assert [p["payload"]["is_final"] for p in published] == [False, False]
+        assert all("pcm_data" not in p["payload"] for p in published)
+
+        assert store.get("trace-seq-1:0") is not None
+        assert store.get("trace-seq-1:1") is not None
+        assert store.get("trace-seq-1:2") is None
 
     asyncio.run(_run())

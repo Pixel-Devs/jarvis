@@ -15,7 +15,7 @@ class AudioClip:
 class AudioStore:
     """Thread-safe bounded LRU cache for synthesized TTS clips fetched via gRPC."""
 
-    def __init__(self, max_items: int = 16) -> None:
+    def __init__(self, max_items: int = 32) -> None:
         self._max_items = max(1, max_items)
         self._items: OrderedDict[str, AudioClip] = OrderedDict()
         self._lock = Lock()

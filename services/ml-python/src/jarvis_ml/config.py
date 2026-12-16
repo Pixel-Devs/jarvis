@@ -25,5 +25,5 @@ class Config:
             tts_engine=os.getenv("TTS_ENGINE", "piper"),
             piper_voice=os.getenv("PIPER_VOICE", "en_US-lessac-medium"),
             model_cache_dir=os.getenv("MODEL_CACHE_DIR", "/root/.cache/jarvis-ml"),
-            audio_cache_max_items=max(1, int(os.getenv("AUDIO_CACHE_MAX_ITEMS", "16"))),
+            audio_cache_max_items=max(1, int(os.getenv("AUDIO_CACHE_MAX_ITEMS", "32"))),
         )

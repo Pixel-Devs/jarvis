@@ -3,6 +3,8 @@ import json
 import logging
 import signal
 import sys
+import time
+from collections.abc import Awaitable, Callable
 
 import grpc
 import nats
@@ -14,15 +16,18 @@ from jarvis_ml.events import (
     SUBJECT_AUDIO_PLAY,
     SUBJECT_INPUT_TEXT,
     SUBJECT_SYS_STATE_ML,
+    AgentResponseChunk,
     make_audio_play_envelope,
-    make_envelope,
     make_input_text_envelope,
+    make_sys_state_envelope,
     parse_agent_response,
 )
 from jarvis_ml.grpc_server import AudioPipelineServicer
 from jarvis_ml.proto import audio_pb2_grpc
 from jarvis_ml.stt import WhisperSTT
 from jarvis_ml.tts import PiperTTS
+
+HEARTBEAT_INTERVAL_SEC = 10.0
 
 
 class JsonFormatter(logging.Formatter):
@@ -50,7 +55,118 @@ def setup_logger() -> logging.Logger:
     return logger
 
 
+class TTSDispatcher:
+    """Synthesizes and publishes TTS chunks sequentially per trace_id to preserve seq order."""
+
+    def __init__(
+        self,
+        tts,
+        audio_store: AudioStore,
+        publish_audio: Callable[[bytes], Awaitable[None]],
+        logger: logging.Logger,
+        idle_timeout_sec: float = 60.0,
+    ) -> None:
+        self._tts = tts
+        self._audio_store = audio_store
+        self._publish_audio = publish_audio
+        self._logger = logger
+        self._idle_timeout_sec = idle_timeout_sec
+        self._queues: dict[str, asyncio.Queue[AgentResponseChunk]] = {}
+        self._workers: dict[str, asyncio.Task[None]] = {}
+
+    async def enqueue(self, chunk: AgentResponseChunk) -> None:
+        queue = self._queues.get(chunk.trace_id)
+        if queue is None:
+            queue = asyncio.Queue()
+            self._queues[chunk.trace_id] = queue
+            self._workers[chunk.trace_id] = asyncio.create_task(
+                self._run_trace_worker(chunk.trace_id, queue)
+            )
+        await queue.put(chunk)
+
+    async def _run_trace_worker(
+        self, trace_id: str, queue: asyncio.Queue[AgentResponseChunk]
+    ) -> None:
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(queue.get(), timeout=self._idle_timeout_sec)
+                except TimeoutError:
+                    break
+
+                try:
+                    if chunk.text:
+                        await self._process_chunk(chunk)
+                finally:
+                    queue.task_done()
+
+                if chunk.is_final:
+                    break
+        finally:
+            self._queues.pop(trace_id, None)
+            self._workers.pop(trace_id, None)
+
+    async def _process_chunk(self, chunk: AgentResponseChunk) -> None:
+        try:
+            pcm_bytes, sample_rate, channels, duration_ms = await asyncio.to_thread(
+                self._tts.synthesize, chunk.text
+            )
+        except Exception:
+            self._logger.exception(
+                "tts synthesis failed", extra={"trace_id": chunk.trace_id}
+            )
+            return
+
+        audio_id = f"{chunk.trace_id}:{chunk.seq}"
+        self._audio_store.put(
+            audio_id,
+            AudioClip(
+                trace_id=chunk.trace_id,
+                pcm_data=pcm_bytes,
+                sample_rate=sample_rate,
+                channels=channels,
+                duration_ms=duration_ms,
+            ),
+        )
+
+        meta_env = make_audio_play_envelope(
+            trace_id=chunk.trace_id,
+            audio_id=audio_id,
+            sample_rate=sample_rate,
+            channels=channels,
+            duration_ms=duration_ms,
+            text=chunk.text,
+            seq=chunk.seq,
+            is_final=chunk.is_final,
+        )
+        await self._publish_audio(meta_env)
+        self._logger.info(
+            "published tts audio metadata",
+            extra={
+                "trace_id": chunk.trace_id,
+                "audio_id": audio_id,
+                "sample_rate": sample_rate,
+                "duration_ms": round(duration_ms, 2),
+            },
+        )
+
+    async def wait_idle(self) -> None:
+        while self._workers:
+            tasks = list(self._workers.values())
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self) -> None:
+        tasks = list(self._workers.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._queues.clear()
+        self._workers.clear()
+
+
 async def run() -> None:
+    started_at = time.monotonic()
     logger = setup_logger()
     cfg = Config.from_env()
 
@@ -64,51 +180,17 @@ async def run() -> None:
         await nc.publish(SUBJECT_INPUT_TEXT, env)
         await nc.flush()
 
-    async def on_agent_response(msg) -> None:
-        parsed = parse_agent_response(msg.data)
-        if parsed is None:
-            return
-        trace_id, text = parsed
-
-        try:
-            pcm_bytes, sample_rate, channels, duration_ms = await asyncio.to_thread(
-                tts.synthesize, text
-            )
-        except Exception:
-            logger.exception("tts synthesis failed", extra={"trace_id": trace_id})
-            return
-
-        audio_id = trace_id
-        audio_store.put(
-            audio_id,
-            AudioClip(
-                trace_id=trace_id,
-                pcm_data=pcm_bytes,
-                sample_rate=sample_rate,
-                channels=channels,
-                duration_ms=duration_ms,
-            ),
-        )
-
-        meta_env = make_audio_play_envelope(
-            trace_id=trace_id,
-            audio_id=audio_id,
-            sample_rate=sample_rate,
-            channels=channels,
-            duration_ms=duration_ms,
-            text=text,
-        )
+    async def publish_audio(meta_env: bytes) -> None:
         await nc.publish(SUBJECT_AUDIO_PLAY, meta_env)
         await nc.flush()
-        logger.info(
-            "published tts audio metadata",
-            extra={
-                "trace_id": trace_id,
-                "audio_id": audio_id,
-                "sample_rate": sample_rate,
-                "duration_ms": round(duration_ms, 2),
-            },
-        )
+
+    dispatcher = TTSDispatcher(tts, audio_store, publish_audio, logger)
+
+    async def on_agent_response(msg) -> None:
+        chunk = parse_agent_response(msg.data)
+        if chunk is None:
+            return
+        await dispatcher.enqueue(chunk)
 
     sub = await nc.subscribe(SUBJECT_AGENT_RESPONSE, cb=on_agent_response)
 
@@ -118,18 +200,13 @@ async def run() -> None:
     server.add_insecure_port(cfg.grpc_bind)
     await server.start()
 
-    startup_env = make_envelope(
-        trace_id="ml-python-startup",
-        source="ml-python/worker",
-        priority="low",
-        payload={
-            "status": "ready",
-            "stt_model": cfg.stt_model,
-            "tts_engine": cfg.tts_engine,
-            "piper_voice": cfg.piper_voice,
-            "grpc_bind": cfg.grpc_bind,
-        },
-    )
+    state_meta = {
+        "stt_model": cfg.stt_model,
+        "tts_engine": cfg.tts_engine,
+        "piper_voice": cfg.piper_voice,
+        "grpc_bind": cfg.grpc_bind,
+    }
+    startup_env = make_sys_state_envelope("ml-python", "ready", 0, state_meta)
     await nc.publish(SUBJECT_SYS_STATE_ML, startup_env)
     await nc.flush()
 
@@ -142,9 +219,24 @@ async def run() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
 
+    async def heartbeat_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=HEARTBEAT_INTERVAL_SEC)
+                break
+            except TimeoutError:
+                uptime_sec = int(time.monotonic() - started_at)
+                hb_env = make_sys_state_envelope("ml-python", "ready", uptime_sec, state_meta)
+                await nc.publish(SUBJECT_SYS_STATE_ML, hb_env)
+
+    hb_task = asyncio.create_task(heartbeat_loop())
+
     await stop_event.wait()
     logger.info("shutting down ml-python worker")
     await sub.unsubscribe()
+    hb_task.cancel()
+    await asyncio.gather(hb_task, return_exceptions=True)
+    await dispatcher.close()
     await server.stop(grace=5)
     await nc.drain()
 
