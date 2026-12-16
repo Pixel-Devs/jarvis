@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	SubjectInputText     = "jarvis.input.text"
-	SubjectAgentResponse = "jarvis.agent.response"
-	SubjectAgentConfirm  = "jarvis.agent.confirm"
-	SubjectSysStateCore  = "jarvis.sys.state.core-go"
+	SubjectInputText         = "jarvis.input.text"
+	SubjectAgentResponse     = "jarvis.agent.response"
+	SubjectAgentConfirm      = "jarvis.agent.confirm"
+	SubjectAgentConfirmReply = "jarvis.agent.confirm.reply"
+	SubjectSysStateCore      = "jarvis.sys.state.core-go"
 )
 
 // Priority represents the allowed priority levels in contracts/schemas/events.schema.json.
@@ -160,6 +161,69 @@ func NewSysState(service, source, status string, uptimeSec int64, meta map[strin
 		payload[k] = v
 	}
 	return NewEnvelope(service+"-heartbeat", source, PriorityLow, payload)
+}
+
+// ConfirmRequestPayload defines the payload published on jarvis.agent.confirm.
+type ConfirmRequestPayload struct {
+	ConfirmID  string
+	Tool       string
+	Access     string
+	Arguments  any
+	TimeoutSec int
+	Summary    string
+}
+
+// NewConfirmRequest constructs a jarvis.agent.confirm Envelope preserving traceID.
+func NewConfirmRequest(traceID string, p ConfirmRequestPayload) Envelope {
+	timeoutSec := p.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	args := p.Arguments
+	if args == nil {
+		args = map[string]any{}
+	}
+	return NewEnvelope(traceID, "core-go/guard", PriorityHigh, map[string]any{
+		"confirm_id":  p.ConfirmID,
+		"tool":        p.Tool,
+		"access":      p.Access,
+		"arguments":   args,
+		"timeout_sec": timeoutSec,
+		"summary":     p.Summary,
+	})
+}
+
+// ConfirmReply represents a decoded jarvis.agent.confirm.reply message.
+type ConfirmReply struct {
+	TraceID   string
+	ConfirmID string
+	Decision  string
+	Reason    string
+}
+
+// ParseConfirmReply decodes and validates a jarvis.agent.confirm.reply NATS message.
+func ParseConfirmReply(data []byte) (ConfirmReply, error) {
+	env, err := DecodeAndValidate(data)
+	if err != nil {
+		return ConfirmReply{}, err
+	}
+	confirmID, _ := env.Payload["confirm_id"].(string)
+	confirmID = strings.TrimSpace(confirmID)
+	if confirmID == "" {
+		return ConfirmReply{}, errors.New("confirm_id is required")
+	}
+	decision, _ := env.Payload["decision"].(string)
+	decision = strings.ToLower(strings.TrimSpace(decision))
+	if decision != "approve" && decision != "deny" {
+		return ConfirmReply{}, fmt.Errorf("invalid decision %q: must be approve or deny", decision)
+	}
+	reason, _ := env.Payload["reason"].(string)
+	return ConfirmReply{
+		TraceID:   env.TraceID,
+		ConfirmID: confirmID,
+		Decision:  decision,
+		Reason:    strings.TrimSpace(reason),
+	}, nil
 }
 
 func isValidTimestamp(ts string) bool {

@@ -3,7 +3,10 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"jarvis/services/core-go/internal/gateway"
 )
@@ -349,5 +352,254 @@ func TestOrchestrator_HandleTextStream_WithToolsAndUsage(t *testing.T) {
 	}
 	if res.Usage.PromptTokens != 140 || res.Usage.CompletionTokens != 35 || res.Usage.TotalTokens != 175 {
 		t.Fatalf("unexpected accumulated usage: %+v", res.Usage)
+	}
+}
+
+type stubConfirmer struct {
+	decision ConfirmDecision
+	err      error
+	calls    int
+}
+
+func (s *stubConfirmer) RequestApproval(_ context.Context, _ ConfirmRequest) (ConfirmDecision, error) {
+	s.calls++
+	return s.decision, s.err
+}
+
+type policyTools struct {
+	mu       sync.Mutex
+	executed []string
+	onExec   func(name, argsJSON string) (string, error)
+}
+
+func (p *policyTools) ListTools() []any { return nil }
+
+func (p *policyTools) Classify(name string) ToolAccess {
+	switch name {
+	case "list_docs", "read_doc", "list_notes", "read_note":
+		return ToolReadOnly
+	case "create_note", "append_note":
+		return ToolWrite
+	default:
+		return ToolDestructive
+	}
+}
+
+func (p *policyTools) Execute(_ context.Context, _, name, argsJSON string) (string, error) {
+	p.mu.Lock()
+	p.executed = append(p.executed, name)
+	p.mu.Unlock()
+	if p.onExec != nil {
+		return p.onExec(name, argsJSON)
+	}
+	return "ok:" + name, nil
+}
+
+type captureLLM struct {
+	responses []gateway.ChatResponse
+	requests  []gateway.ChatRequest
+	calls     int
+}
+
+func (c *captureLLM) Chat(_ context.Context, _ string, req gateway.ChatRequest) (gateway.ChatResponse, error) {
+	c.requests = append(c.requests, req)
+	idx := c.calls
+	if idx >= len(c.responses) {
+		idx = len(c.responses) - 1
+	}
+	c.calls++
+	return c.responses[idx], nil
+}
+
+func TestOrchestrator_ApprovalGate_ApproveDenyTimeoutAndReadOnly(t *testing.T) {
+	makeWriteLLM := func(toolName string) *captureLLM {
+		return &captureLLM{
+			responses: []gateway.ChatResponse{
+				{
+					Model: "jarvis-fast",
+					Choices: []gateway.Choice{
+						{
+							Message: gateway.Message{
+								Role: "assistant",
+								ToolCalls: []gateway.ToolCall{
+									{
+										ID:       "call-w1",
+										Type:     "function",
+										Function: gateway.ToolFunction{Name: toolName, Arguments: `{"path":"note.md","content":"hi"}`},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Model: "jarvis-fast",
+					Choices: []gateway.Choice{
+						{Message: gateway.Message{Role: "assistant", Content: "Final reply"}},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("read_only blocks create_note and append_note", func(t *testing.T) {
+		for _, tool := range []string{"create_note", "append_note"} {
+			tools := &policyTools{}
+			orch := NewOrchestrator(makeWriteLLM(tool), tools, NewGuard("read_only", 6), "jarvis-fast", nil).
+				WithConfirmer(&stubConfirmer{decision: ConfirmDecision{ConfirmID: "c1", Approved: true, Decision: "approve"}})
+
+			_, err := orch.HandleText(context.Background(), "trace-ro-"+tool, "Write note")
+			if !errors.Is(err, ErrReadOnlyMode) {
+				t.Fatalf("expected ErrReadOnlyMode for %s, got %v", tool, err)
+			}
+			if len(tools.executed) != 0 {
+				t.Fatalf("expected 0 executions for %s, got %v", tool, tools.executed)
+			}
+		}
+	})
+
+	t.Run("read_write approve executes tool", func(t *testing.T) {
+		tools := &policyTools{}
+		conf := &stubConfirmer{decision: ConfirmDecision{ConfirmID: "c-ok", Approved: true, Decision: "approve"}}
+		orch := NewOrchestrator(makeWriteLLM("create_note"), tools, NewGuard("read_write", 6), "jarvis-fast", nil).
+			WithConfirmer(conf)
+
+		res, err := orch.HandleText(context.Background(), "trace-ok", "Create note")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Text != "Final reply" || conf.calls != 1 || len(tools.executed) != 1 || tools.executed[0] != "create_note" {
+			t.Fatalf("unexpected state: res=%+v confCalls=%d executed=%v", res, conf.calls, tools.executed)
+		}
+	})
+
+	t.Run("read_write deny does not execute tool", func(t *testing.T) {
+		tools := &policyTools{}
+		llm := makeWriteLLM("create_note")
+		conf := &stubConfirmer{
+			decision: ConfirmDecision{ConfirmID: "c-deny", Approved: false, Decision: "deny", Reason: "user denied"},
+			err:      ErrConfirmationDenied,
+		}
+		orch := NewOrchestrator(llm, tools, NewGuard("read_write", 6), "jarvis-fast", nil).
+			WithConfirmer(conf)
+
+		res, err := orch.HandleText(context.Background(), "trace-deny", "Create note")
+		if err != nil {
+			t.Fatalf("expected graceful LLM reply after deny, got err=%v", err)
+		}
+		if res.Text != "Final reply" || len(tools.executed) != 0 {
+			t.Fatalf("expected no execution on deny, got executed=%v", tools.executed)
+		}
+		lastMsgs := llm.requests[1].Messages
+		toolMsg := lastMsgs[len(lastMsgs)-1]
+		if toolMsg.Role != "tool" || toolMsg.Content == "" {
+			t.Fatalf("expected fail-closed tool feedback message, got %+v", toolMsg)
+		}
+	})
+
+	t.Run("read_write timeout fails closed", func(t *testing.T) {
+		tools := &policyTools{}
+		conf := &stubConfirmer{
+			decision: ConfirmDecision{ConfirmID: "c-to", Approved: false, Decision: "timeout", Reason: "timed out"},
+			err:      ErrConfirmationTimeout,
+		}
+		orch := NewOrchestrator(makeWriteLLM("append_note"), tools, NewGuard("read_write", 6), "jarvis-fast", nil).
+			WithConfirmer(conf)
+
+		_, err := orch.HandleText(context.Background(), "trace-timeout", "Append note")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(tools.executed) != 0 {
+			t.Fatalf("expected no execution on timeout, got %v", tools.executed)
+		}
+	})
+}
+
+func TestOrchestrator_ParallelReadOnlyToolsPreserveOrder(t *testing.T) {
+	llm := &captureLLM{
+		responses: []gateway.ChatResponse{
+			{
+				Model: "jarvis-fast",
+				Choices: []gateway.Choice{
+					{
+						Message: gateway.Message{
+							Role: "assistant",
+							ToolCalls: []gateway.ToolCall{
+								{ID: "c0", Type: "function", Function: gateway.ToolFunction{Name: "read_doc", Arguments: `{"path":"a.md"}`}},
+								{ID: "c1", Type: "function", Function: gateway.ToolFunction{Name: "read_note", Arguments: `{"path":"b.md"}`}},
+								{ID: "c2", Type: "function", Function: gateway.ToolFunction{Name: "list_docs", Arguments: `{}`}},
+							},
+						},
+					},
+				},
+			},
+			{
+				Model: "jarvis-fast",
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", Content: "Combined summary"}},
+				},
+			},
+		},
+	}
+
+	var (
+		mu       sync.Mutex
+		inFlight int
+		maxConc  int
+	)
+	tools := &policyTools{
+		onExec: func(name, argsJSON string) (string, error) {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxConc {
+				maxConc = inFlight
+			}
+			mu.Unlock()
+
+			// Reverse delays so sequential execution would take longer and could reorder without indexed slots.
+			switch name {
+			case "read_doc":
+				time.Sleep(45 * time.Millisecond)
+			case "read_note":
+				time.Sleep(25 * time.Millisecond)
+			case "list_docs":
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			return fmt.Sprintf("res:%s:%s", name, argsJSON), nil
+		},
+	}
+
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+	res, err := orch.HandleText(context.Background(), "trace-parallel", "Read everything")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Text != "Combined summary" {
+		t.Fatalf("unexpected text: %q", res.Text)
+	}
+	if maxConc < 2 {
+		t.Fatalf("expected concurrent read_only execution (maxConc >= 2), got %d", maxConc)
+	}
+
+	msgs := llm.requests[1].Messages
+	gotToolOrder := []string{
+		msgs[len(msgs)-3].ToolCallID + ":" + msgs[len(msgs)-3].Content,
+		msgs[len(msgs)-2].ToolCallID + ":" + msgs[len(msgs)-2].Content,
+		msgs[len(msgs)-1].ToolCallID + ":" + msgs[len(msgs)-1].Content,
+	}
+	want := []string{
+		`c0:res:read_doc:{"path":"a.md"}`,
+		`c1:res:read_note:{"path":"b.md"}`,
+		`c2:res:list_docs:{}`,
+	}
+	for i := range want {
+		if gotToolOrder[i] != want[i] {
+			t.Fatalf("tool order mismatch at %d: got %q want %q", i, gotToolOrder[i], want[i])
+		}
 	}
 }

@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"jarvis/services/core-go/internal/gateway"
 )
 
-// DefaultSystemPrompt is the static prefix used for all MVP interactions to enable prompt caching.
+// DefaultSystemPrompt is the static prefix used for all V1 interactions to enable prompt caching.
 const DefaultSystemPrompt = `You are Jarvis, a concise, accurate, local-first personal AI assistant running in a terminal environment.
-You are currently operating in read-only MVP mode: do not claim to modify files, run destructive actions, or send external messages.
-When documentation tools (list_docs, read_doc) are available, use them to inspect files in docs/ before answering questions about project architecture, roadmap, or ADRs instead of guessing.
+Never claim to modify files or execute actions that were blocked or denied by the safety guard or approval gate. If a tool is blocked or denied, clearly inform the user and do not retry it automatically.
+When documentation or notes tools (list_docs, read_doc, list_notes, read_note) are available, inspect the relevant files before answering instead of guessing.
 Always reply in the same language as the user's message. Keep spoken responses concise and avoid excessive Markdown symbols (like ** or backticks) so text-to-speech sounds natural.
 Keep answers direct, helpful, and easy to read in a terminal.`
 
@@ -48,11 +49,12 @@ type Result struct {
 
 // Orchestrator coordinates LLM calls, tool execution, and safety guards.
 type Orchestrator struct {
-	llm    LLMClient
-	tools  ToolExecutor
-	guard  *Guard
-	model  string
-	logger *slog.Logger
+	llm       LLMClient
+	tools     ToolExecutor
+	guard     *Guard
+	confirmer Confirmer
+	model     string
+	logger    *slog.Logger
 }
 
 // NewOrchestrator constructs an Orchestrator. tools may be nil when no MCP servers are attached.
@@ -67,6 +69,12 @@ func NewOrchestrator(llm LLMClient, tools ToolExecutor, guard *Guard, model stri
 		model:  model,
 		logger: logger,
 	}
+}
+
+// WithConfirmer attaches an Approval Gate Confirmer for write/destructive tools in read_write mode.
+func (o *Orchestrator) WithConfirmer(c Confirmer) *Orchestrator {
+	o.confirmer = c
+	return o
 }
 
 // HandleText processes a user text prompt under a per-trace circuit breaker and read-only guard.
@@ -163,24 +171,107 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, fmt.Errorf("model requested tool execution without configured MCP tools")
 		}
 
-		for _, tc := range msg.ToolCalls {
+		type plannedCall struct {
+			tc           gateway.ToolCall
+			access       ToolAccess
+			needsConfirm bool
+		}
+
+		planned := make([]plannedCall, len(msg.ToolCalls))
+		for i, tc := range msg.ToolCalls {
 			access := o.tools.Classify(tc.Function.Name)
-			if authErr := o.guard.AuthorizeTool(tc.Function.Name, access); authErr != nil {
+			needsConfirm, authErr := o.guard.RequiresConfirmation(tc.Function.Name, access)
+			if authErr != nil {
 				o.logger.Warn("tool blocked by guard", "trace_id", traceID, "tool", tc.Function.Name, "access", access, "error", authErr)
 				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, authErr
 			}
+			if needsConfirm && o.confirmer == nil {
+				o.logger.Warn("tool blocked: no approval gate configured", "trace_id", traceID, "tool", tc.Function.Name, "access", access)
+				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, fmt.Errorf("%w (%s)", ErrConfirmationRequired, tc.Function.Name)
+			}
+			planned[i] = plannedCall{
+				tc:           tc,
+				access:       access,
+				needsConfirm: needsConfirm,
+			}
+		}
 
-			o.logger.Info("executing mcp tool", "trace_id", traceID, "tool", tc.Function.Name, "iteration", iter)
+		outputs := make([]string, len(planned))
+		var roWG sync.WaitGroup
+
+		for i, item := range planned {
+			if item.needsConfirm {
+				continue
+			}
+			idx := i
+			tc := item.tc
+			roWG.Add(1)
+			go func() {
+				defer roWG.Done()
+				o.logger.Info("executing mcp tool", "trace_id", traceID, "tool", tc.Function.Name, "access", item.access, "iteration", iter)
+				out, execErr := o.tools.Execute(ctx, traceID, tc.Function.Name, tc.Function.Arguments)
+				if execErr != nil {
+					out = fmt.Sprintf("tool error: %v", execErr)
+				}
+				outputs[idx] = out
+			}()
+		}
+
+		for i, item := range planned {
+			if !item.needsConfirm {
+				continue
+			}
+			tc := item.tc
+			dec, confErr := o.confirmer.RequestApproval(ctx, ConfirmRequest{
+				TraceID:  traceID,
+				Tool:     tc.Function.Name,
+				Access:   item.access,
+				ArgsJSON: tc.Function.Arguments,
+			})
+			o.logger.Info("approval gate resolved",
+				"trace_id", traceID,
+				"confirm_id", dec.ConfirmID,
+				"tool", tc.Function.Name,
+				"access", item.access,
+				"decision", dec.Decision,
+				"iteration", iter,
+			)
+			if confErr != nil || !dec.Approved {
+				if ctx.Err() != nil {
+					roWG.Wait()
+					return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctx.Err()
+				}
+				reason := dec.Reason
+				if reason == "" && confErr != nil {
+					reason = confErr.Error()
+				}
+				outputs[i] = fmt.Sprintf("tool blocked by approval gate (%s): %s. Do not retry this tool call.", dec.Decision, reason)
+				continue
+			}
+
+			o.logger.Info("executing gated mcp tool",
+				"trace_id", traceID,
+				"confirm_id", dec.ConfirmID,
+				"tool", tc.Function.Name,
+				"access", item.access,
+				"decision", dec.Decision,
+				"iteration", iter,
+			)
 			out, execErr := o.tools.Execute(ctx, traceID, tc.Function.Name, tc.Function.Arguments)
 			if execErr != nil {
 				out = fmt.Sprintf("tool error: %v", execErr)
 			}
+			outputs[i] = out
+		}
 
+		roWG.Wait()
+
+		for i, tc := range msg.ToolCalls {
 			messages = append(messages, gateway.Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
-				Content:    out,
+				Content:    outputs[i],
 			})
 		}
 	}

@@ -22,11 +22,19 @@ func TestGuard_AuthorizeTool_ReadOnlyMode(t *testing.T) {
 func TestGuard_AuthorizeTool_ReadWriteMode(t *testing.T) {
 	g := NewGuard("read_write", 6)
 
-	if err := g.AuthorizeTool("write_file", ToolWrite); err != nil {
-		t.Fatalf("expected write tool to be allowed in read_write mode, got %v", err)
+	if err := g.AuthorizeTool("read_note", ToolReadOnly); err != nil {
+		t.Fatalf("expected read_only tool to be allowed in read_write mode, got %v", err)
+	}
+	if err := g.AuthorizeTool("write_file", ToolWrite); !errors.Is(err, ErrConfirmationRequired) {
+		t.Fatalf("expected ErrConfirmationRequired for write tool without confirmer, got %v", err)
 	}
 	if err := g.AuthorizeTool("delete_file", ToolDestructive); !errors.Is(err, ErrConfirmationRequired) {
 		t.Fatalf("expected ErrConfirmationRequired for destructive tool, got %v", err)
+	}
+
+	needsConfirm, err := g.RequiresConfirmation("create_note", ToolWrite)
+	if err != nil || !needsConfirm {
+		t.Fatalf("expected RequiresConfirmation=true for write tool in read_write mode, got (%v, %v)", needsConfirm, err)
 	}
 }
 
