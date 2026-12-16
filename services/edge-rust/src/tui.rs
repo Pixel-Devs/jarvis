@@ -1,0 +1,623 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Stdout};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use futures::StreamExt;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::Terminal;
+use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::audio::{RecordingSession, TARGET_SAMPLE_RATE};
+use crate::audio_queue::AudioPlayerHandle;
+use crate::events::{
+    parse_agent_response, parse_sys_state, Envelope, SUBJECT_AGENT_RESPONSE, SUBJECT_INPUT_TEXT,
+    SUBJECT_SYS_STATE_ALL,
+};
+use crate::grpc_client;
+use crate::AudioPlayEvent;
+
+const HEARTBEAT_STALE_SECS: u64 = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityState {
+    Idle,
+    Recording,
+    Thinking,
+    Streaming,
+    Speaking,
+}
+
+impl ActivityState {
+    fn label(self) -> &'static str {
+        match self {
+            ActivityState::Idle => "[idle]",
+            ActivityState::Recording => "[recording]",
+            ActivityState::Thinking => "[thinking]",
+            ActivityState::Streaming => "[streaming]",
+            ActivityState::Speaking => "[speaking]",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            ActivityState::Idle => Color::DarkGray,
+            ActivityState::Recording => Color::Red,
+            ActivityState::Thinking => Color::Yellow,
+            ActivityState::Streaming => Color::Cyan,
+            ActivityState::Speaking => Color::Green,
+        }
+    }
+}
+
+struct ServiceStatus {
+    status: String,
+    last_seen: Instant,
+}
+
+struct ChatEntry {
+    trace_id: String,
+    role: &'static str,
+    model: Option<String>,
+    chunks: BTreeMap<u64, String>,
+    error: Option<String>,
+    is_final: bool,
+}
+
+impl ChatEntry {
+    fn display_text(&self) -> String {
+        if let Some(err) = &self.error {
+            return format!("error: {err}");
+        }
+        let mut out = String::new();
+        for part in self.chunks.values() {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(trimmed);
+        }
+        out
+    }
+}
+
+enum InternalMsg {
+    SttDone {
+        trace_id: String,
+        result: Result<String, String>,
+    },
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self, String> {
+        enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(format!("failed to enter alternate screen: {err}"));
+        }
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                return Err(format!("failed to create terminal: {err}"));
+            }
+        };
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+struct TuiApp {
+    services: HashMap<String, ServiceStatus>,
+    active_model: String,
+    active_mode: String,
+    entries: Vec<ChatEntry>,
+    trace_to_idx: HashMap<String, usize>,
+    input: String,
+    scroll_offset: u16,
+    auto_scroll: bool,
+    activity: ActivityState,
+    recording: Option<RecordingSession>,
+    status_note: Option<String>,
+}
+
+impl TuiApp {
+    fn new() -> Self {
+        Self {
+            services: HashMap::new(),
+            active_model: "jarvis-fast".to_string(),
+            active_mode: "read_only".to_string(),
+            entries: Vec::new(),
+            trace_to_idx: HashMap::new(),
+            input: String::new(),
+            scroll_offset: 0,
+            auto_scroll: true,
+            activity: ActivityState::Idle,
+            recording: None,
+            status_note: None,
+        }
+    }
+
+    fn push_user_message(&mut self, trace_id: String, text: String) {
+        let mut chunks = BTreeMap::new();
+        chunks.insert(0, text);
+        self.entries.push(ChatEntry {
+            trace_id,
+            role: "you",
+            model: None,
+            chunks,
+            error: None,
+            is_final: true,
+        });
+        self.auto_scroll = true;
+    }
+
+    fn apply_agent_chunk(
+        &mut self,
+        trace_id: String,
+        seq: u64,
+        text: String,
+        model: Option<String>,
+        error: Option<String>,
+        is_final: bool,
+    ) {
+        if let Some(m) = &model {
+            if !m.is_empty() {
+                self.active_model = m.clone();
+            }
+        }
+
+        let key = format!("agent:{trace_id}");
+        if let Some(&idx) = self.trace_to_idx.get(&key) {
+            let entry = &mut self.entries[idx];
+            if !text.trim().is_empty() {
+                entry.chunks.insert(seq, text);
+            }
+            if model.is_some() {
+                entry.model = model;
+            }
+            if error.is_some() {
+                entry.error = error;
+            }
+            if is_final {
+                entry.is_final = true;
+            }
+        } else {
+            let mut chunks = BTreeMap::new();
+            if !text.trim().is_empty() {
+                chunks.insert(seq, text);
+            }
+            let idx = self.entries.len();
+            self.entries.push(ChatEntry {
+                trace_id,
+                role: "jarvis",
+                model,
+                chunks,
+                error,
+                is_final,
+            });
+            self.trace_to_idx.insert(key, idx);
+        }
+
+        self.auto_scroll = true;
+        if self.recording.is_none() {
+            self.activity = if is_final {
+                ActivityState::Idle
+            } else {
+                ActivityState::Streaming
+            };
+        }
+    }
+
+    fn effective_activity(&self, is_speaking: bool) -> ActivityState {
+        if self.recording.is_some() {
+            ActivityState::Recording
+        } else if is_speaking {
+            ActivityState::Speaking
+        } else {
+            self.activity
+        }
+    }
+
+    fn service_badge(&self, name: &str) -> (&'static str, Color) {
+        match self.services.get(name) {
+            Some(svc) if svc.last_seen.elapsed() <= Duration::from_secs(HEARTBEAT_STALE_SECS) => {
+                if svc.status == "ready" || svc.status == "online" {
+                    ("online", Color::Green)
+                } else {
+                    ("degraded", Color::Yellow)
+                }
+            }
+            Some(_) => ("stale", Color::Yellow),
+            None => ("offline", Color::DarkGray),
+        }
+    }
+}
+
+pub async fn run_tui(
+    client: async_nats::Client,
+    grpc_url: String,
+    _playback_enabled: bool,
+    mut audio_rx: broadcast::Receiver<AudioPlayEvent>,
+    audio_player: AudioPlayerHandle,
+) -> Result<(), String> {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        default_hook(info);
+    }));
+
+    let mut resp_sub = client
+        .subscribe(SUBJECT_AGENT_RESPONSE)
+        .await
+        .map_err(|e| format!("failed to subscribe to {SUBJECT_AGENT_RESPONSE}: {e}"))?;
+    let mut state_sub = client
+        .subscribe(SUBJECT_SYS_STATE_ALL)
+        .await
+        .map_err(|e| format!("failed to subscribe to {SUBJECT_SYS_STATE_ALL}: {e}"))?;
+
+    let mut term_guard = TerminalGuard::enter()?;
+    let mut app = TuiApp::new();
+    let mut term_events = EventStream::new();
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
+    let mut render_tick = tokio::time::interval(Duration::from_millis(100));
+
+    loop {
+        let speaking = audio_player.is_speaking();
+        term_guard
+            .terminal
+            .draw(|f| draw_ui(f, &mut app, speaking))
+            .map_err(|e| format!("terminal draw failed: {e}"))?;
+
+        tokio::select! {
+            _ = render_tick.tick() => {}
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(TermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
+                        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            audio_player.stop();
+                            break;
+                        }
+                        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            toggle_ptt(&mut app, &grpc_url, &audio_player, &internal_tx);
+                            continue;
+                        }
+                        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            audio_player.stop();
+                            app.status_note = Some("Audio stopped".to_string());
+                            continue;
+                        }
+                        match key.code {
+                            KeyCode::Up => {
+                                app.auto_scroll = false;
+                                app.scroll_offset = app.scroll_offset.saturating_sub(1);
+                            }
+                            KeyCode::Down => {
+                                app.auto_scroll = false;
+                                app.scroll_offset = app.scroll_offset.saturating_add(1);
+                            }
+                            KeyCode::PageUp => {
+                                app.auto_scroll = false;
+                                app.scroll_offset = app.scroll_offset.saturating_sub(8);
+                            }
+                            KeyCode::PageDown => {
+                                app.auto_scroll = false;
+                                app.scroll_offset = app.scroll_offset.saturating_add(8);
+                            }
+                            KeyCode::Backspace => {
+                                app.input.pop();
+                            }
+                            KeyCode::Enter => {
+                                let text = app.input.trim().to_string();
+                                app.input.clear();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if matches!(text.as_str(), "/quit" | "/exit") {
+                                    audio_player.stop();
+                                    break;
+                                }
+                                if matches!(text.as_str(), "/stop" | "/s") {
+                                    audio_player.stop();
+                                    app.status_note = Some("Audio stopped".to_string());
+                                    continue;
+                                }
+                                if matches!(text.as_str(), "/ptt" | "/v") {
+                                    toggle_ptt(&mut app, &grpc_url, &audio_player, &internal_tx);
+                                    continue;
+                                }
+                                if text.starts_with('/') {
+                                    app.status_note = Some(format!("Unknown command: {text}"));
+                                    continue;
+                                }
+
+                                if let Err(err) = submit_prompt(&client, &mut app, &audio_player, &text).await {
+                                    app.status_note = Some(err);
+                                }
+                            }
+                            KeyCode::Char(c) => {
+                                app.input.push(c);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => {
+                        app.status_note = Some(format!("terminal event error: {err}"));
+                    }
+                    None => break,
+                }
+            }
+            maybe_resp = resp_sub.next() => {
+                if let Some(msg) = maybe_resp {
+                    if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
+                        if reply.is_final {
+                            audio_player.mark_final_seq(env.trace_id.clone(), reply.seq);
+                        }
+                        app.apply_agent_chunk(
+                            env.trace_id,
+                            reply.seq,
+                            reply.text,
+                            reply.model,
+                            reply.error,
+                            reply.is_final,
+                        );
+                    }
+                }
+            }
+            maybe_state = state_sub.next() => {
+                if let Some(msg) = maybe_state {
+                    if let Ok(st) = parse_sys_state(msg.subject.as_str(), &msg.payload) {
+                        if let Some(m) = &st.model {
+                            if st.service == "core-go" && !m.is_empty() {
+                                app.active_model = m.clone();
+                            }
+                        }
+                        if let Some(mode) = &st.mode {
+                            if st.service == "core-go" && !mode.is_empty() {
+                                app.active_mode = mode.clone();
+                            }
+                        }
+                        app.services.insert(
+                            st.service,
+                            ServiceStatus {
+                                status: st.status,
+                                last_seen: Instant::now(),
+                            },
+                        );
+                    }
+                }
+            }
+            audio_res = audio_rx.recv() => {
+                match audio_res {
+                    Ok(evt) => audio_player.enqueue(evt.trace_id, evt.meta),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            maybe_internal = internal_rx.recv() => {
+                if let Some(InternalMsg::SttDone { trace_id, result }) = maybe_internal {
+                    match result {
+                        Ok(transcript) => {
+                            app.push_user_message(trace_id.clone(), format!("[stt] {transcript}"));
+                            audio_player.activate_trace(trace_id);
+                            app.activity = ActivityState::Thinking;
+                            app.status_note = None;
+                        }
+                        Err(err) => {
+                            app.activity = ActivityState::Idle;
+                            app.status_note = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    drop(term_guard);
+    Ok(())
+}
+
+async fn submit_prompt(
+    client: &async_nats::Client,
+    app: &mut TuiApp,
+    audio_player: &AudioPlayerHandle,
+    text: &str,
+) -> Result<(), String> {
+    let env = Envelope::new_input_text(text);
+    let trace_id = env.trace_id.clone();
+    let payload = serde_json::to_vec(&env).map_err(|e| format!("serialize failed: {e}"))?;
+
+    audio_player.activate_trace(trace_id.clone());
+    app.push_user_message(trace_id, text.to_string());
+    app.activity = ActivityState::Thinking;
+    app.status_note = None;
+
+    client
+        .publish(SUBJECT_INPUT_TEXT, payload.into())
+        .await
+        .map_err(|e| format!("publish failed: {e}"))?;
+    client
+        .flush()
+        .await
+        .map_err(|e| format!("flush failed: {e}"))?;
+    Ok(())
+}
+
+fn toggle_ptt(
+    app: &mut TuiApp,
+    grpc_url: &str,
+    audio_player: &AudioPlayerHandle,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if let Some(session) = app.recording.take() {
+        app.activity = ActivityState::Thinking;
+        app.status_note = Some("Transcribing audio...".to_string());
+        let stopped = session.stop();
+        let grpc = grpc_url.to_string();
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            let res = match stopped {
+                Ok(pcm) if pcm.is_empty() => Err("no audio captured".to_string()),
+                Ok(pcm) => {
+                    let trace_id = Uuid::now_v7().to_string();
+                    match grpc_client::transcribe_pcm(
+                        &grpc,
+                        &trace_id,
+                        pcm,
+                        TARGET_SAMPLE_RATE as i32,
+                    )
+                    .await
+                    {
+                        Ok(tr) if tr.text.trim().is_empty() => {
+                            Err("STT returned empty transcript".to_string())
+                        }
+                        Ok(tr) => {
+                            let _ = tx.send(InternalMsg::SttDone {
+                                trace_id,
+                                result: Ok(tr.text.trim().to_string()),
+                            });
+                            return;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(InternalMsg::SttDone {
+                trace_id: String::new(),
+                result: res,
+            });
+        });
+        return;
+    }
+
+    audio_player.stop();
+    match RecordingSession::start() {
+        Ok(session) => {
+            app.recording = Some(session);
+            app.activity = ActivityState::Recording;
+            app.status_note = Some("Recording... press Ctrl+R or /ptt to send".to_string());
+        }
+        Err(err) => {
+            app.status_note = Some(format!("PTT unavailable: {err}"));
+        }
+    }
+}
+
+fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(3),
+        ])
+        .split(f.area());
+
+    let (core_lbl, core_col) = app.service_badge("core-go");
+    let (ml_lbl, ml_col) = app.service_badge("ml-python");
+    let (edge_lbl, edge_col) = app.service_badge("edge-rust");
+    let activity = app.effective_activity(is_speaking);
+
+    let status_line = Line::from(vec![
+        Span::styled(" core-go:", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(core_lbl, Style::default().fg(core_col)),
+        Span::raw(" | "),
+        Span::styled("ml-python:", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(ml_lbl, Style::default().fg(ml_col)),
+        Span::raw(" | "),
+        Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(edge_lbl, Style::default().fg(edge_col)),
+        Span::raw(format!(
+            " | model: {} | mode: {} ",
+            app.active_model, app.active_mode
+        )),
+    ]);
+
+    let status_widget = Paragraph::new(status_line)
+        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.1 Status "));
+    f.render_widget(status_widget, chunks[0]);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    for entry in &app.entries {
+        let short_trace = &entry.trace_id[..entry.trace_id.len().min(8)];
+        let header_style = if entry.role == "you" {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else if entry.error.is_some() {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        };
+
+        let label = match (&entry.model, entry.role) {
+            (Some(m), "jarvis") => format!("jarvis [{m} | {short_trace}]> "),
+            _ => format!("{} [{short_trace}]> ", entry.role),
+        };
+        let body = entry.display_text();
+        let suffix = if !entry.is_final { " ..." } else { "" };
+
+        lines.push(Line::from(vec![
+            Span::styled(label, header_style),
+            Span::raw(format!("{body}{suffix}")),
+        ]));
+        lines.push(Line::raw(""));
+    }
+
+    let inner_height = chunks[1].height.saturating_sub(2) as usize;
+    if app.auto_scroll {
+        let total = lines.len();
+        app.scroll_offset = total.saturating_sub(inner_height) as u16;
+    }
+
+    let conv_title = Line::from(vec![
+        Span::raw(" Conversation "),
+        Span::styled(
+            activity.label(),
+            Style::default().fg(activity.color()).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ]);
+
+    let conv_widget = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(conv_title))
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll_offset, 0));
+    f.render_widget(conv_widget, chunks[1]);
+
+    let input_title = if let Some(note) = &app.status_note {
+        format!(" Input ({note}) ")
+    } else {
+        " Enter: send | Ctrl+R / /ptt: voice | Ctrl+S / /stop: mute | Ctrl+C / /quit ".to_string()
+    };
+    let input_widget = Paragraph::new(format!("> {}", app.input))
+        .block(Block::default().borders(Borders::ALL).title(input_title));
+    f.render_widget(input_widget, chunks[2]);
+}

@@ -7,6 +7,7 @@ pub const SUBJECT_INPUT_TEXT: &str = "jarvis.input.text";
 pub const SUBJECT_AGENT_RESPONSE: &str = "jarvis.agent.response";
 pub const SUBJECT_AUDIO_PLAY: &str = "jarvis.audio.play";
 pub const SUBJECT_SYS_STATE_EDGE: &str = "jarvis.sys.state.edge-rust";
+pub const SUBJECT_SYS_STATE_ALL: &str = "jarvis.sys.state.>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,9 +40,12 @@ impl Envelope {
         }
     }
 
-    pub fn new_state(status: &str) -> Self {
+    pub fn new_state_heartbeat(status: &str, uptime_sec: u64, mode: &str) -> Self {
         let mut payload = Map::new();
         payload.insert("status".to_string(), Value::String(status.to_string()));
+        payload.insert("service".to_string(), Value::String("edge-rust".to_string()));
+        payload.insert("uptime_sec".to_string(), Value::from(uptime_sec));
+        payload.insert("mode".to_string(), Value::String(mode.to_string()));
         Self {
             trace_id: Uuid::now_v7().to_string(),
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -50,11 +54,18 @@ impl Envelope {
             payload,
         }
     }
+
+    #[allow(dead_code)]
+    pub fn new_state(status: &str) -> Self {
+        Self::new_state_heartbeat(status, 0, "cli")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentReply {
     pub text: String,
+    pub seq: u64,
+    pub is_final: bool,
     pub model: Option<String>,
     pub iterations: Option<u64>,
     pub error: Option<String>,
@@ -70,6 +81,14 @@ pub fn parse_agent_response(bytes: &[u8]) -> Result<(Envelope, AgentReply), Stri
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+
+    let seq = env.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
+
+    let is_final = env
+        .payload
+        .get("is_final")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let model = env
         .payload
@@ -87,6 +106,8 @@ pub fn parse_agent_response(bytes: &[u8]) -> Result<(Envelope, AgentReply), Stri
 
     let reply = AgentReply {
         text,
+        seq,
+        is_final,
         model,
         iterations,
         error,
@@ -98,6 +119,8 @@ pub fn parse_agent_response(bytes: &[u8]) -> Result<(Envelope, AgentReply), Stri
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPlayMeta {
     pub audio_id: String,
+    pub seq: u64,
+    pub is_final: bool,
     pub sample_rate: u32,
 }
 
@@ -113,6 +136,14 @@ pub fn parse_audio_play(bytes: &[u8]) -> Result<(Envelope, AudioPlayMeta), Strin
         .ok_or_else(|| "audio.play missing payload.audio_id".to_string())?
         .to_string();
 
+    let seq = env.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
+
+    let is_final = env
+        .payload
+        .get("is_final")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let sample_rate = env
         .payload
         .get("sample_rate")
@@ -124,9 +155,74 @@ pub fn parse_audio_play(bytes: &[u8]) -> Result<(Envelope, AudioPlayMeta), Strin
         env,
         AudioPlayMeta {
             audio_id,
+            seq,
+            is_final,
             sample_rate,
         },
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysStateEvent {
+    pub service: String,
+    pub status: String,
+    pub uptime_sec: u64,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+}
+
+pub fn parse_sys_state(subject: &str, bytes: &[u8]) -> Result<SysStateEvent, String> {
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid sys.state JSON: {err}"))?;
+
+    let subject_svc = subject.strip_prefix("jarvis.sys.state.").unwrap_or("").trim();
+    let service = env
+        .payload
+        .get("service")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if !subject_svc.is_empty() {
+                subject_svc.to_string()
+            } else {
+                env.source.split('/').next().unwrap_or("unknown").to_string()
+            }
+        });
+
+    let status = env
+        .payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ready")
+        .to_string();
+
+    let uptime_sec = env
+        .payload
+        .get("uptime_sec")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let model = env
+        .payload
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| env.payload.get("stt_model").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+
+    let mode = env
+        .payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    Ok(SysStateEvent {
+        service,
+        status,
+        uptime_sec,
+        model,
+        mode,
+    })
 }
 
 #[cfg(test)]
@@ -209,6 +305,49 @@ mod tests {
         let (env, meta) = parse_audio_play(raw).expect("parse audio.play");
         assert_eq!(env.trace_id, "019af000-0000-7000-8000-000000000003");
         assert_eq!(meta.audio_id, "019af000-0000-7000-8000-000000000003");
+        assert_eq!(meta.seq, 0);
+        assert!(meta.is_final);
         assert_eq!(meta.sample_rate, 22050);
+    }
+
+    #[test]
+    fn parse_streaming_seq_and_is_final() {
+        let agent_chunk = br#"{
+            "trace_id": "019af000-0000-7000-8000-000000000010",
+            "timestamp": "2026-12-15T22:00:00Z",
+            "source": "core-go/agent",
+            "priority": "normal",
+            "payload": {"text": "First sentence.", "seq": 1, "is_final": false, "model": "jarvis-fast"}
+        }"#;
+        let (_, reply) = parse_agent_response(agent_chunk).expect("parse streaming agent chunk");
+        assert_eq!(reply.seq, 1);
+        assert!(!reply.is_final);
+        assert_eq!(reply.text, "First sentence.");
+
+        let audio_chunk = br#"{
+            "trace_id": "019af000-0000-7000-8000-000000000010",
+            "timestamp": "2026-12-15T22:00:01Z",
+            "source": "ml-python/tts",
+            "priority": "normal",
+            "payload": {"audio_id": "019af000-0000-7000-8000-000000000010:1", "seq": 1, "is_final": false, "sample_rate": 22050, "channels": 1}
+        }"#;
+        let (_, meta) = parse_audio_play(audio_chunk).expect("parse streaming audio.play");
+        assert_eq!(meta.audio_id, "019af000-0000-7000-8000-000000000010:1");
+        assert_eq!(meta.seq, 1);
+        assert!(!meta.is_final);
+
+        let hb_raw = br#"{
+            "trace_id": "core-go-heartbeat",
+            "timestamp": "2026-12-15T22:00:02Z",
+            "source": "core-go/daemon",
+            "priority": "low",
+            "payload": {"service": "core-go", "status": "ready", "uptime_sec": 30, "model": "jarvis-fast", "mode": "read_only"}
+        }"#;
+        let hb = parse_sys_state("jarvis.sys.state.core-go", hb_raw).expect("parse sys state");
+        assert_eq!(hb.service, "core-go");
+        assert_eq!(hb.status, "ready");
+        assert_eq!(hb.uptime_sec, 30);
+        assert_eq!(hb.model.as_deref(), Some("jarvis-fast"));
+        assert_eq!(hb.mode.as_deref(), Some("read_only"));
     }
 }

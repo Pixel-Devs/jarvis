@@ -30,6 +30,10 @@ pull-local-model model="qwen3:4b":
 edge:
     cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run
 
+# Abre a TUI interativa (ratatui) do edge-rust no host
+tui:
+    cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run -- --tui
+
 # Sobe o backend e já abre o edge-rust no terminal
 dev: up edge
 

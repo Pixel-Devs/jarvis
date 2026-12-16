@@ -1,12 +1,15 @@
 mod audio;
+mod audio_queue;
 mod events;
 mod grpc_client;
+mod tui;
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_nats::Subscriber;
 use futures::StreamExt;
@@ -15,15 +18,16 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use audio::{play_pcm_i16, RecordingSession, TARGET_SAMPLE_RATE};
+use audio_queue::AudioPlayerHandle;
 use events::{
     parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, Envelope,
     SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_EDGE,
 };
 
 #[derive(Debug, Clone)]
-struct AudioPlayEvent {
-    trace_id: String,
-    meta: AudioPlayMeta,
+pub struct AudioPlayEvent {
+    pub trace_id: String,
+    pub meta: AudioPlayMeta,
 }
 
 enum CliMode {
@@ -31,6 +35,7 @@ enum CliMode {
     Once(String),
     PushToTalk,
     Interactive,
+    Tui,
 }
 
 fn parse_args() -> Result<CliMode, String> {
@@ -41,6 +46,7 @@ fn parse_args() -> Result<CliMode, String> {
 
     match first.as_str() {
         "-h" | "--help" => Ok(CliMode::Help),
+        "--tui" => Ok(CliMode::Tui),
         "--ptt" => Ok(CliMode::PushToTalk),
         "--once" | "-p" => {
             let rest: Vec<String> = args.collect();
@@ -56,9 +62,10 @@ fn parse_args() -> Result<CliMode, String> {
 
 fn print_usage() {
     println!(
-        "jarvis-edge — native host CLI and push-to-talk audio edge for Jarvis\n\n\
+        "jarvis-edge — native host CLI, TUI and push-to-talk audio edge for Jarvis\n\n\
          USAGE:\n  \
            jarvis-edge                Start interactive REPL (/ptt for voice, /stop to mute, /quit to exit)\n  \
+           jarvis-edge --tui          Start interactive ratatui TUI with live service status\n  \
            jarvis-edge --ptt          Record one push-to-talk voice command and exit\n  \
            jarvis-edge --once <TEXT>  Send one text prompt and exit\n  \
            jarvis-edge -p <TEXT>      Alias for --once\n  \
@@ -83,11 +90,31 @@ async fn wait_for_agent_reply(
     timeout: Duration,
 ) -> Result<AgentReply, String> {
     tokio::time::timeout(timeout, async {
+        let mut chunks: BTreeMap<u64, String> = BTreeMap::new();
         while let Some(msg) = subscriber.next().await {
             match parse_agent_response(&msg.payload) {
                 Ok((resp_env, reply)) => {
-                    if resp_env.trace_id == trace_id {
-                        return Ok(reply);
+                    if resp_env.trace_id != trace_id {
+                        continue;
+                    }
+                    if !reply.text.trim().is_empty() {
+                        chunks.insert(reply.seq, reply.text.clone());
+                    }
+                    if reply.is_final || reply.error.is_some() {
+                        let combined = chunks
+                            .values()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        return Ok(AgentReply {
+                            text: combined,
+                            seq: reply.seq,
+                            is_final: true,
+                            model: reply.model,
+                            iterations: reply.iterations,
+                            error: reply.error,
+                        });
                     }
                 }
                 Err(err) => {
@@ -148,44 +175,70 @@ fn spawn_tts_playback(
     *active_audio = Some(Arc::clone(&cancel));
 
     tokio::spawn(async move {
-        let meta = match wait_for_audio_event(&mut rx, &trace_id, Duration::from_secs(60)).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                if !cancel.load(Ordering::Relaxed) {
-                    eprintln!("warning: {err}");
-                }
+        let mut pending: BTreeMap<u64, AudioPlayMeta> = BTreeMap::new();
+        let mut next_seq: u64 = 0;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
                 return;
             }
-        };
 
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-
-        match grpc_client::fetch_audio(&grpc_url, &trace_id, &meta.audio_id).await {
-            Ok((pcm, rate)) => {
-                if cancel.load(Ordering::Relaxed) {
+            if let Some(meta) = pending.remove(&next_seq) {
+                next_seq += 1;
+                play_single_meta(&grpc_url, &trace_id, &meta, Arc::clone(&cancel)).await;
+                if meta.is_final {
                     return;
                 }
-                let effective_rate = if rate > 0 { rate } else { meta.sample_rate };
-                let cancel_for_play = Arc::clone(&cancel);
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    play_pcm_i16(&pcm, effective_rate, cancel_for_play)
-                })
-                .await
-                .map_err(|e| format!("playback task panicked: {e}"))
-                .and_then(|r| r)
-                {
-                    eprintln!("warning: audio playback failed: {err}");
-                }
+                continue;
             }
-            Err(err) => {
-                if !cancel.load(Ordering::Relaxed) {
-                    eprintln!("warning: failed to fetch TTS audio via gRPC: {err}");
+
+            match wait_for_audio_event(&mut rx, &trace_id, Duration::from_secs(60)).await {
+                Ok(meta) => {
+                    if meta.seq >= next_seq {
+                        pending.insert(meta.seq, meta);
+                    }
+                }
+                Err(err) => {
+                    if !cancel.load(Ordering::Relaxed) && next_seq == 0 {
+                        eprintln!("warning: {err}");
+                    }
+                    return;
                 }
             }
         }
     });
+}
+
+async fn play_single_meta(
+    grpc_url: &str,
+    trace_id: &str,
+    meta: &AudioPlayMeta,
+    cancel: Arc<AtomicBool>,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    match grpc_client::fetch_audio(grpc_url, trace_id, &meta.audio_id).await {
+        Ok((pcm, rate)) => {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let effective_rate = if rate > 0 { rate } else { meta.sample_rate };
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || play_pcm_i16(&pcm, effective_rate, cancel))
+                    .await
+                    .map_err(|e| format!("playback task panicked: {e}"))
+                    .and_then(|r| r)
+            {
+                eprintln!("warning: audio playback failed: {err}");
+            }
+        }
+        Err(err) => {
+            if !cancel.load(Ordering::Relaxed) {
+                eprintln!("warning: failed to fetch TTS audio via gRPC: {err}");
+            }
+        }
+    }
 }
 
 async fn play_tts_blocking(
@@ -193,23 +246,33 @@ async fn play_tts_blocking(
     grpc_url: &str,
     trace_id: &str,
 ) {
-    match wait_for_audio_event(rx, trace_id, Duration::from_secs(60)).await {
-        Ok(meta) => match grpc_client::fetch_audio(grpc_url, trace_id, &meta.audio_id).await {
-            Ok((pcm, rate)) => {
-                let effective_rate = if rate > 0 { rate } else { meta.sample_rate };
-                let cancel = Arc::new(AtomicBool::new(false));
-                if let Err(err) =
-                    tokio::task::spawn_blocking(move || play_pcm_i16(&pcm, effective_rate, cancel))
-                        .await
-                        .map_err(|e| format!("playback task panicked: {e}"))
-                        .and_then(|r| r)
-                {
-                    eprintln!("warning: audio playback failed: {err}");
+    let mut pending: BTreeMap<u64, AudioPlayMeta> = BTreeMap::new();
+    let mut next_seq: u64 = 0;
+
+    loop {
+        if let Some(meta) = pending.remove(&next_seq) {
+            next_seq += 1;
+            let cancel = Arc::new(AtomicBool::new(false));
+            play_single_meta(grpc_url, trace_id, &meta, cancel).await;
+            if meta.is_final {
+                return;
+            }
+            continue;
+        }
+
+        match wait_for_audio_event(rx, trace_id, Duration::from_secs(60)).await {
+            Ok(meta) => {
+                if meta.seq >= next_seq {
+                    pending.insert(meta.seq, meta);
                 }
             }
-            Err(err) => eprintln!("warning: failed to fetch TTS audio via gRPC: {err}"),
-        },
-        Err(err) => eprintln!("warning: {err}"),
+            Err(err) => {
+                if next_seq == 0 {
+                    eprintln!("warning: {err}");
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -337,7 +400,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let (audio_tx, _) = broadcast::channel::<AudioPlayEvent>(32);
+    let (audio_tx, _) = broadcast::channel::<AudioPlayEvent>(64);
     let audio_tx_clone = audio_tx.clone();
     tokio::spawn(async move {
         while let Some(msg) = audio_sub.next().await {
@@ -355,14 +418,49 @@ async fn main() -> ExitCode {
         }
     });
 
-    if let Ok(state_bytes) = serde_json::to_vec(&Envelope::new_state("ready")) {
+    let mode_label = match &mode {
+        CliMode::Tui => "tui",
+        CliMode::PushToTalk => "ptt",
+        CliMode::Once(_) => "once",
+        CliMode::Interactive => "repl",
+        CliMode::Help => "help",
+    };
+
+    if let Ok(state_bytes) = serde_json::to_vec(&Envelope::new_state_heartbeat("ready", 0, mode_label)) {
         let _ = client
             .publish(SUBJECT_SYS_STATE_EDGE, state_bytes.into())
             .await;
     }
 
-    match mode {
+    let started_at = Instant::now();
+    let hb_client = client.clone();
+    let hb_mode = mode_label.to_string();
+    let hb_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let uptime = started_at.elapsed().as_secs();
+            if let Ok(bytes) = serde_json::to_vec(&Envelope::new_state_heartbeat("ready", uptime, &hb_mode)) {
+                let _ = hb_client.publish(SUBJECT_SYS_STATE_EDGE, bytes.into()).await;
+            }
+        }
+    });
+
+    let exit_code = match mode {
         CliMode::Help => ExitCode::SUCCESS,
+        CliMode::Tui => {
+            drop(resp_sub);
+            let audio_rx = audio_tx.subscribe();
+            let audio_player = AudioPlayerHandle::spawn(grpc_url.clone(), playback_enabled);
+            match tui::run_tui(client.clone(), grpc_url, playback_enabled, audio_rx, audio_player).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("tui error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliMode::Once(prompt) => {
             match send_text_and_wait(&client, &mut resp_sub, &prompt, timeout).await {
                 Ok((trace_id, reply)) => {
@@ -511,5 +609,8 @@ async fn main() -> ExitCode {
 
             ExitCode::SUCCESS
         }
-    }
+    };
+
+    hb_task.abort();
+    exit_code
 }
