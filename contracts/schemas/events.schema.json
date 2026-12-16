@@ -77,6 +77,31 @@
         "uptime_sec": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": true
+    },
+    "AgentConfirmPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.agent.confirm (core-go -> edge-rust) para aprovação humana de ações write/destructive.",
+      "required": ["confirm_id", "tool", "access", "arguments", "timeout_sec", "summary"],
+      "properties": {
+        "confirm_id": { "type": "string", "description": "UUIDv7 único da solicitação de confirmação." },
+        "tool": { "type": "string" },
+        "access": { "type": "string", "enum": ["write", "destructive"] },
+        "arguments": { "type": ["object", "string"] },
+        "timeout_sec": { "type": "integer", "minimum": 1, "default": 30 },
+        "summary": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "AgentConfirmReplyPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.agent.confirm.reply (edge-rust -> core-go) propagando o trace_id original.",
+      "required": ["confirm_id", "decision"],
+      "properties": {
+        "confirm_id": { "type": "string" },
+        "decision": { "type": "string", "enum": ["approve", "deny"] },
+        "reason": { "type": "string" }
+      },
+      "additionalProperties": true
     }
   }
 }
