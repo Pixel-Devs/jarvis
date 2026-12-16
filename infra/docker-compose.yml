@@ -68,6 +68,24 @@ services:
       - nats
     restart: unless-stopped
 
+  integrations-ts:
+    build:
+      context: ../services/integrations-ts
+      dockerfile: Dockerfile
+    container_name: jarvis-integrations-ts
+    ports:
+      - "127.0.0.1:3001:3001" # MCP SSE HTTP server (healthcheck + debug)
+    environment:
+      - PORT=3001
+      - HOST=0.0.0.0
+      - NOTES_ROOT=/data/notes
+      - NATS_URL=nats://nats:4222
+    volumes:
+      - ../notes:/data/notes
+    depends_on:
+      - nats
+    restart: unless-stopped
+
   core-go:
     build:
       context: ../services/core-go
@@ -78,15 +96,18 @@ services:
       - AI_GATEWAY_URL=http://ai-gateway:4000/v1
       - AI_GATEWAY_KEY=${LITELLM_MASTER_KEY:-sk-jarvis-local-dev}
       - AI_GATEWAY_TIMEOUT_SEC=180
-      - JARVIS_MODE=read_only   # Trava do Conselho para o MVP
+      - JARVIS_MODE=${JARVIS_MODE:-read_only} # Trava segura por padrão; use read_write no .env para habilitar Approval Gates
+      - CONFIRM_TIMEOUT_SEC=${CONFIRM_TIMEOUT_SEC:-30}
       - MAX_TOOL_ITERATIONS=6   # Circuit Breaker por trace_id
       - MCP_DOCS_BIN=/usr/local/bin/jarvis-mcp-docs
       - MCP_DOCS_ROOT=/data/docs
+      - MCP_INTEGRATIONS_URL=http://integrations-ts:3001/sse
     volumes:
       - ../docs:/data/docs:ro
     depends_on:
       - nats
       - ai-gateway
+      - integrations-ts
     restart: unless-stopped
 
 volumes:

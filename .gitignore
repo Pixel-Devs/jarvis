@@ -87,6 +87,11 @@ yarn-error.log*
 *.sqlite
 *.sqlite3
 
+# --- Notas Locais (sandbox integrations-ts) ---
+notes/*.md
+notes/**/*.md
+!notes/.gitkeep
+
 # --- Docker e Infraestrutura Local ---
 docker-compose.override.yml
 infra/docker-compose.override.yml

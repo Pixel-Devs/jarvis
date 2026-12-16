@@ -136,3 +136,45 @@ jobs:
         if: steps.check.outputs.exists != 'true'
         run: |
           echo "Skipping ml-python: services/ml-python/pyproject.toml not present yet."
+
+  integrations-ts:
+    name: TypeScript (integrations-ts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for integrations-ts package
+        id: check
+        run: |
+          if [ -f "services/integrations-ts/package.json" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up pnpm
+        if: steps.check.outputs.exists == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: services/integrations-ts/pnpm-lock.yaml
+
+      - name: Install, build, and test integrations-ts
+        if: steps.check.outputs.exists == 'true'
+        working-directory: services/integrations-ts
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm test
+
+      - name: Skip integrations-ts (not initialized yet)
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          echo "Skipping integrations-ts: services/integrations-ts/package.json not present yet."
