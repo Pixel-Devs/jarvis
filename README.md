@@ -1,6 +1,6 @@
 # Jarvis — Polyglot Local-First Terminal AI Assistant
 
-[![CI](https://github.com/brandas-pc/jarvis/actions/workflows/ci.yml/badge.svg)](https://github.com/brandas-pc/jarvis/actions/workflows/ci.yml)
+[![CI](https://github.com/Pixel-Devs/jarvis/actions/workflows/ci.yml/badge.svg)](https://github.com/Pixel-Devs/jarvis/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Language / Idioma:** [English (EN)](#english-documentation) | [Português (PT-BR)](#documentação-em-português-pt-br)
