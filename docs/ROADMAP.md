@@ -8,8 +8,9 @@
 - [x] Logs estruturados com `trace_id` (UUIDv7) de ponta a ponta.
 
 ## V1 (Uso Diário e Proatividade)
-- [ ] Wake Word local (`ort`), *wake acknowledgment*, TTS em streaming por frase e *barge-in*.
-- [ ] TUI completa em `ratatui` com painel de status (`jarvis.sys.state.*`).
+- [x] **V1.1:** TTS em streaming por frase (`core-go` SSE + `SentenceSplitter`, `ml-python` fila por `seq`, `edge-rust` fila ordenada e `/stop`).
+- [x] **V1.1:** TUI completa em `ratatui` (`edge-rust --tui` / `just tui`) com painel de status ao vivo (`jarvis.sys.state.*`, heartbeats a cada 10s).
+- [ ] Wake Word local (`ort`), *wake acknowledgment* e *barge-in* automático via VAD.
 - [ ] `integrations-ts` + `n8n` (WhatsApp, Gmail, Calendar) com *Approval Gates* (`jarvis.agent.confirm`).
 - [ ] Contexto sob demanda no `edge-rust` (clipboard / janela ativa / OCR pontual).
 - [ ] Focus Mode automático e Digest inteligente (batching de notificações no NATS JetStream).
