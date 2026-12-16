@@ -252,3 +252,102 @@ func TestStripThinking(t *testing.T) {
 		t.Fatalf("unexpected plain text: %q", got)
 	}
 }
+
+type stubStreamingLLM struct {
+	stubLLM
+	streamDeltas [][]string
+}
+
+func (s *stubStreamingLLM) ChatStream(_ context.Context, _ string, _ gateway.ChatRequest, onDelta func(string) error) (gateway.ChatResponse, error) {
+	idx := s.calls
+	s.calls++
+	if idx < len(s.errs) && s.errs[idx] != nil {
+		return gateway.ChatResponse{}, s.errs[idx]
+	}
+	if idx < len(s.streamDeltas) && onDelta != nil {
+		for _, d := range s.streamDeltas[idx] {
+			if err := onDelta(d); err != nil {
+				return gateway.ChatResponse{}, err
+			}
+		}
+	}
+	if idx >= len(s.responses) {
+		idx = len(s.responses) - 1
+	}
+	return s.responses[idx], nil
+}
+
+func TestOrchestrator_HandleTextStream_WithToolsAndUsage(t *testing.T) {
+	llm := &stubStreamingLLM{
+		stubLLM: stubLLM{
+			responses: []gateway.ChatResponse{
+				{
+					Model: "gemini/gemini-3.5-flash-lite",
+					Usage: gateway.Usage{PromptTokens: 50, CompletionTokens: 10, TotalTokens: 60},
+					Choices: []gateway.Choice{
+						{
+							Message: gateway.Message{
+								Role: "assistant",
+								ToolCalls: []gateway.ToolCall{
+									{
+										ID:       "call-1",
+										Type:     "function",
+										Function: gateway.ToolFunction{Name: "read_doc", Arguments: `{"path":"ROADMAP.md"}`},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Model: "gemini/gemini-3.5-flash-lite",
+					Usage: gateway.Usage{PromptTokens: 90, CompletionTokens: 25, TotalTokens: 115},
+					Choices: []gateway.Choice{
+						{
+							Message: gateway.Message{
+								Role:    "assistant",
+								Content: "<think>ok</think>First sentence. Second sentence! Tail",
+							},
+						},
+					},
+				},
+			},
+		},
+		streamDeltas: [][]string{
+			nil,
+			{"<think>ok</think>", "First sentence. ", "Second sentence! ", "Tail"},
+		},
+	}
+
+	tools := &stubTools{access: ToolReadOnly}
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+
+	type emitted struct {
+		seq        int
+		sentence   string
+		iterations int
+	}
+	var chunks []emitted
+
+	res, err := orch.HandleTextStream(context.Background(), "trace-stream-orch", "Read roadmap", func(seq int, sentence, _ string, iterations int) {
+		chunks = append(chunks, emitted{seq: seq, sentence: sentence, iterations: iterations})
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 streamed chunks, got %d: %+v", len(chunks), chunks)
+	}
+	if chunks[0].seq != 0 || chunks[0].sentence != "First sentence." || chunks[0].iterations != 1 {
+		t.Fatalf("unexpected chunk 0: %+v", chunks[0])
+	}
+	if chunks[1].seq != 1 || chunks[1].sentence != "Second sentence!" || chunks[1].iterations != 1 {
+		t.Fatalf("unexpected chunk 1: %+v", chunks[1])
+	}
+	if res.RemainingText != "Tail" || res.NextSeq != 2 {
+		t.Fatalf("unexpected remaining=%q nextSeq=%d", res.RemainingText, res.NextSeq)
+	}
+	if res.Usage.PromptTokens != 140 || res.Usage.CompletionTokens != 35 || res.Usage.TotalTokens != 175 {
+		t.Fatalf("unexpected accumulated usage: %+v", res.Usage)
+	}
+}

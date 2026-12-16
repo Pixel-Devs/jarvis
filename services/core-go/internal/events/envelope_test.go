@@ -92,4 +92,74 @@ func TestNewResponse_RoundTrip(t *testing.T) {
 	if decoded.Source != "core-go/agent" {
 		t.Fatalf("unexpected source: %q", decoded.Source)
 	}
+	if isFinal, ok := decoded.Payload["is_final"].(bool); !ok || !isFinal {
+		t.Fatalf("expected is_final=true, got %v", decoded.Payload["is_final"])
+	}
+}
+
+func TestNewResponseChunkAndFinal_RoundTrip(t *testing.T) {
+	chunk := NewResponseChunk("019af000-0000-7000-8000-000000000001", "First sentence.", "jarvis-fast", 0, 1)
+	chunkBytes, err := json.Marshal(chunk)
+	if err != nil {
+		t.Fatalf("marshal chunk failed: %v", err)
+	}
+	decodedChunk, err := DecodeAndValidate(chunkBytes)
+	if err != nil {
+		t.Fatalf("decode chunk failed: %v", err)
+	}
+	if decodedChunk.Payload["is_final"] != false {
+		t.Fatalf("expected is_final=false, got %v", decodedChunk.Payload["is_final"])
+	}
+	if decodedChunk.Payload["seq"] != float64(0) {
+		t.Fatalf("expected seq=0, got %v", decodedChunk.Payload["seq"])
+	}
+
+	finalEnv := NewResponseFinal(
+		"019af000-0000-7000-8000-000000000001",
+		"Second sentence.",
+		"gemini/gemini-3.5-flash-lite",
+		1,
+		1,
+		&UsagePayload{PromptTokens: 100, CompletionTokens: 25, TotalTokens: 125},
+		"",
+	)
+	finalBytes, err := json.Marshal(finalEnv)
+	if err != nil {
+		t.Fatalf("marshal final failed: %v", err)
+	}
+	decodedFinal, err := DecodeAndValidate(finalBytes)
+	if err != nil {
+		t.Fatalf("decode final failed: %v", err)
+	}
+	if decodedFinal.Payload["is_final"] != true {
+		t.Fatalf("expected is_final=true, got %v", decodedFinal.Payload["is_final"])
+	}
+	if decodedFinal.Payload["seq"] != float64(1) {
+		t.Fatalf("expected seq=1, got %v", decodedFinal.Payload["seq"])
+	}
+	usageMap, ok := decodedFinal.Payload["usage"].(map[string]any)
+	if !ok || usageMap["total_tokens"] != float64(125) {
+		t.Fatalf("expected usage.total_tokens=125, got %v", decodedFinal.Payload["usage"])
+	}
+}
+
+func TestNewSysState_RoundTrip(t *testing.T) {
+	env := NewSysState("core-go", "core-go/daemon", "ready", 42, map[string]any{
+		"mode":  "read_only",
+		"model": "jarvis-fast",
+	})
+	data, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal sys state failed: %v", err)
+	}
+	decoded, err := DecodeAndValidate(data)
+	if err != nil {
+		t.Fatalf("decode sys state failed: %v", err)
+	}
+	if decoded.Payload["service"] != "core-go" || decoded.Payload["status"] != "ready" {
+		t.Fatalf("unexpected sys state payload: %+v", decoded.Payload)
+	}
+	if decoded.Payload["uptime_sec"] != float64(42) {
+		t.Fatalf("expected uptime_sec=42, got %v", decoded.Payload["uptime_sec"])
+	}
 }

@@ -21,6 +21,14 @@ type LLMClient interface {
 	Chat(ctx context.Context, traceID string, req gateway.ChatRequest) (gateway.ChatResponse, error)
 }
 
+// StreamingLLMClient is optionally implemented by LLM clients that support SSE streaming.
+type StreamingLLMClient interface {
+	ChatStream(ctx context.Context, traceID string, req gateway.ChatRequest, onDelta func(string) error) (gateway.ChatResponse, error)
+}
+
+// SentenceCallback is invoked as soon as a complete sentence is ready during streaming.
+type SentenceCallback func(seq int, sentence, model string, iterations int)
+
 // ToolExecutor abstracts MCP tool discovery, access classification, and execution.
 type ToolExecutor interface {
 	ListTools() []any
@@ -30,10 +38,12 @@ type ToolExecutor interface {
 
 // Result contains the final agent response and execution metadata.
 type Result struct {
-	Text       string
-	Model      string
-	Iterations int
-	Usage      gateway.Usage
+	Text          string
+	RemainingText string
+	NextSeq       int
+	Model         string
+	Iterations    int
+	Usage         gateway.Usage
 }
 
 // Orchestrator coordinates LLM calls, tool execution, and safety guards.
@@ -61,6 +71,11 @@ func NewOrchestrator(llm LLMClient, tools ToolExecutor, guard *Guard, model stri
 
 // HandleText processes a user text prompt under a per-trace circuit breaker and read-only guard.
 func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string) (Result, error) {
+	return o.HandleTextStream(ctx, traceID, userText, nil)
+}
+
+// HandleTextStream processes a user text prompt, streaming complete sentences via onSentence when supported.
+func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText string, onSentence SentenceCallback) (Result, error) {
 	messages := []gateway.Message{
 		{Role: "system", Content: DefaultSystemPrompt},
 		{Role: "user", Content: userText},
@@ -74,15 +89,37 @@ func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string)
 	breaker := o.guard.NewTraceBreaker(traceID)
 	var totalUsage gateway.Usage
 	lastModel := o.model
+	seq := 0
+	streamClient, canStream := o.llm.(StreamingLLMClient)
 
 	for {
-		resp, err := o.llm.Chat(ctx, traceID, gateway.ChatRequest{
+		req := gateway.ChatRequest{
 			Model:    o.model,
 			Messages: messages,
 			Tools:    toolDefs,
-		})
+		}
+
+		var (
+			resp     gateway.ChatResponse
+			err      error
+			splitter *SentenceSplitter
+		)
+
+		if onSentence != nil && canStream {
+			splitter = NewSentenceSplitter()
+			resp, err = streamClient.ChatStream(ctx, traceID, req, func(delta string) error {
+				for _, sentence := range splitter.Push(delta) {
+					onSentence(seq, sentence, lastModel, breaker.Count())
+					seq++
+				}
+				return nil
+			})
+		} else {
+			resp, err = o.llm.Chat(ctx, traceID, req)
+		}
+
 		if err != nil {
-			return Result{Model: lastModel, Iterations: breaker.Count(), Usage: totalUsage}, err
+			return Result{Model: lastModel, NextSeq: seq, Iterations: breaker.Count(), Usage: totalUsage}, err
 		}
 
 		totalUsage.PromptTokens += resp.Usage.PromptTokens
@@ -99,31 +136,38 @@ func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string)
 		msg := resp.Choices[0].Message
 
 		if len(msg.ToolCalls) == 0 {
+			clean := stripThinking(msg.Content)
+			rem := clean
+			if splitter != nil {
+				rem = splitter.Flush()
+			}
 			return Result{
-				Text:       stripThinking(msg.Content),
-				Model:      lastModel,
-				Iterations: breaker.Count(),
-				Usage:      totalUsage,
+				Text:          clean,
+				RemainingText: rem,
+				NextSeq:       seq,
+				Model:         lastModel,
+				Iterations:    breaker.Count(),
+				Usage:         totalUsage,
 			}, nil
 		}
 
 		iter, err := breaker.Next()
 		if err != nil {
 			o.logger.Warn("circuit breaker tripped", "trace_id", traceID, "iterations", iter, "error", err)
-			return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, err
+			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, err
 		}
 
 		messages = append(messages, msg)
 
 		if o.tools == nil {
-			return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, fmt.Errorf("model requested tool execution without configured MCP tools")
+			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, fmt.Errorf("model requested tool execution without configured MCP tools")
 		}
 
 		for _, tc := range msg.ToolCalls {
 			access := o.tools.Classify(tc.Function.Name)
 			if authErr := o.guard.AuthorizeTool(tc.Function.Name, access); authErr != nil {
 				o.logger.Warn("tool blocked by guard", "trace_id", traceID, "tool", tc.Function.Name, "access", access, "error", authErr)
-				return Result{Model: lastModel, Iterations: iter, Usage: totalUsage}, authErr
+				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, authErr
 			}
 
 			o.logger.Info("executing mcp tool", "trace_id", traceID, "tool", tc.Function.Name, "iteration", iter)

@@ -1,12 +1,14 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -33,11 +35,18 @@ type ToolFunction struct {
 	Arguments string `json:"arguments"`
 }
 
+// StreamOptions configures OpenAI-compatible SSE stream metadata.
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
 // ChatRequest is the OpenAI-compatible /chat/completions request body.
 type ChatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Tools    []any     `json:"tools,omitempty"`
+	Model         string         `json:"model"`
+	Messages      []Message      `json:"messages"`
+	Tools         []any          `json:"tools,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
 }
 
 // ChatResponse is the OpenAI-compatible /chat/completions response body.
@@ -123,4 +132,205 @@ func (c *Client) Chat(ctx context.Context, traceID string, req ChatRequest) (Cha
 	}
 
 	return chatResp, nil
+}
+
+type chatStreamChunk struct {
+	ID      string              `json:"id"`
+	Model   string              `json:"model"`
+	Choices []chatStreamChoice  `json:"choices"`
+	Usage   *Usage              `json:"usage,omitempty"`
+}
+
+type chatStreamChoice struct {
+	Index        int             `json:"index"`
+	Delta        chatStreamDelta `json:"delta"`
+	FinishReason string          `json:"finish_reason"`
+}
+
+type chatStreamDelta struct {
+	Role      string                `json:"role,omitempty"`
+	Content   string                `json:"content,omitempty"`
+	ToolCalls []chatStreamToolDelta `json:"tool_calls,omitempty"`
+}
+
+type chatStreamToolDelta struct {
+	Index    int          `json:"index"`
+	ID       string       `json:"id,omitempty"`
+	Type     string       `json:"type,omitempty"`
+	Function ToolFunction `json:"function"`
+}
+
+// ChatStream sends a streaming chat completion request (SSE) to the AI Gateway.
+// It invokes onDelta for each non-empty text delta and returns the assembled ChatResponse.
+func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest, onDelta func(string) error) (ChatResponse, error) {
+	req.Stream = true
+	req.StreamOptions = &StreamOptions{IncludeUsage: true}
+
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("marshal chat stream request: %w", err)
+	}
+
+	endpoint := c.baseURL + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("build http request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	if traceID != "" {
+		httpReq.Header.Set("X-Jarvis-Trace-ID", traceID)
+	}
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("call ai gateway stream: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return ChatResponse{}, fmt.Errorf("ai gateway returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	// Graceful fallback if the gateway returns a non-streaming JSON payload.
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if err != nil {
+			return ChatResponse{}, fmt.Errorf("read ai gateway response: %w", err)
+		}
+		var chatResp ChatResponse
+		if err := json.Unmarshal(respBytes, &chatResp); err != nil {
+			return ChatResponse{}, fmt.Errorf("decode ai gateway response: %w", err)
+		}
+		if len(chatResp.Choices) == 0 {
+			return ChatResponse{}, fmt.Errorf("ai gateway returned empty choices")
+		}
+		if onDelta != nil && len(chatResp.Choices[0].Message.ToolCalls) == 0 && chatResp.Choices[0].Message.Content != "" {
+			if err := onDelta(chatResp.Choices[0].Message.Content); err != nil {
+				return ChatResponse{}, err
+			}
+		}
+		return chatResp, nil
+	}
+
+	var (
+		respID       string
+		respModel    string
+		finishReason string
+		usage        Usage
+		contentBuf   strings.Builder
+		toolCallsMap = make(map[int]*ToolCall)
+		sawChunk     bool
+	)
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+
+		var chunk chatStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return ChatResponse{}, fmt.Errorf("decode sse chunk: %w", err)
+		}
+		sawChunk = true
+
+		if chunk.ID != "" {
+			respID = chunk.ID
+		}
+		if chunk.Model != "" {
+			respModel = chunk.Model
+		}
+		if chunk.Usage != nil {
+			usage = *chunk.Usage
+		}
+
+		for _, ch := range chunk.Choices {
+			if ch.Index != 0 {
+				continue
+			}
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+			if ch.Delta.Content != "" {
+				contentBuf.WriteString(ch.Delta.Content)
+				if onDelta != nil {
+					if err := onDelta(ch.Delta.Content); err != nil {
+						return ChatResponse{}, err
+					}
+				}
+			}
+			for _, td := range ch.Delta.ToolCalls {
+				tc, exists := toolCallsMap[td.Index]
+				if !exists {
+					tc = &ToolCall{Type: "function"}
+					toolCallsMap[td.Index] = tc
+				}
+				if td.ID != "" {
+					tc.ID = td.ID
+				}
+				if td.Type != "" {
+					tc.Type = td.Type
+				}
+				if td.Function.Name != "" {
+					tc.Function.Name += td.Function.Name
+				}
+				if td.Function.Arguments != "" {
+					tc.Function.Arguments += td.Function.Arguments
+				}
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return ChatResponse{}, fmt.Errorf("read ai gateway sse stream: %w", err)
+	}
+	if !sawChunk {
+		return ChatResponse{}, fmt.Errorf("ai gateway returned empty sse stream")
+	}
+
+	var toolCalls []ToolCall
+	if len(toolCallsMap) > 0 {
+		indices := make([]int, 0, len(toolCallsMap))
+		for idx := range toolCallsMap {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		toolCalls = make([]ToolCall, 0, len(indices))
+		for _, idx := range indices {
+			toolCalls = append(toolCalls, *toolCallsMap[idx])
+		}
+	}
+
+	return ChatResponse{
+		ID:    respID,
+		Model: respModel,
+		Choices: []Choice{
+			{
+				Index: 0,
+				Message: Message{
+					Role:      "assistant",
+					Content:   contentBuf.String(),
+					ToolCalls: toolCalls,
+				},
+				FinishReason: finishReason,
+			},
+		},
+		Usage: usage,
+	}, nil
 }

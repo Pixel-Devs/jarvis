@@ -19,9 +19,13 @@ import (
 	jmcp "jarvis/services/core-go/internal/mcp"
 )
 
-const maxConcurrentRequests = 8
+const (
+	maxConcurrentRequests = 8
+	heartbeatInterval     = 10 * time.Second
+)
 
 func main() {
+	startedAt := time.Now()
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
@@ -113,10 +117,29 @@ func main() {
 			reqCtx, cancel := context.WithTimeout(rootCtx, reqTimeout)
 			defer cancel()
 
-			res, handleErr := orch.HandleText(reqCtx, e.TraceID, text)
+			res, handleErr := orch.HandleTextStream(reqCtx, e.TraceID, text, func(seq int, sentence, chunkModel string, iterations int) {
+				if chunkModel == "" {
+					chunkModel = cfg.Model
+				}
+				chunkEnv := events.NewResponseChunk(e.TraceID, sentence, chunkModel, seq, iterations)
+				chunkBytes, marshalErr := json.Marshal(chunkEnv)
+				if marshalErr != nil {
+					logger.Error("failed to marshal agent response chunk", "trace_id", e.TraceID, "seq", seq, "error", marshalErr)
+					return
+				}
+				if pubErr := nc.Publish(events.SubjectAgentResponse, chunkBytes); pubErr != nil {
+					logger.Error("failed to publish agent response chunk", "trace_id", e.TraceID, "seq", seq, "error", pubErr)
+				}
+			})
+
 			model := res.Model
 			if model == "" {
 				model = cfg.Model
+			}
+			usagePayload := &events.UsagePayload{
+				PromptTokens:     res.Usage.PromptTokens,
+				CompletionTokens: res.Usage.CompletionTokens,
+				TotalTokens:      res.Usage.TotalTokens,
 			}
 
 			var outEnv events.Envelope
@@ -125,22 +148,24 @@ func main() {
 					"trace_id", e.TraceID,
 					"model", model,
 					"iterations", res.Iterations,
+					"chunks", res.NextSeq,
 					"prompt_tokens", res.Usage.PromptTokens,
 					"completion_tokens", res.Usage.CompletionTokens,
 					"total_tokens", res.Usage.TotalTokens,
 					"error", handleErr,
 				)
-				outEnv = events.NewResponse(e.TraceID, "", model, res.Iterations, handleErr.Error())
+				outEnv = events.NewResponseFinal(e.TraceID, "", model, res.NextSeq, res.Iterations, usagePayload, handleErr.Error())
 			} else {
 				logger.Info("publishing agent response",
 					"trace_id", e.TraceID,
 					"model", model,
 					"iterations", res.Iterations,
+					"chunks", res.NextSeq,
 					"prompt_tokens", res.Usage.PromptTokens,
 					"completion_tokens", res.Usage.CompletionTokens,
 					"total_tokens", res.Usage.TotalTokens,
 				)
-				outEnv = events.NewResponse(e.TraceID, res.Text, model, res.Iterations, "")
+				outEnv = events.NewResponseFinal(e.TraceID, res.RemainingText, model, res.NextSeq, res.Iterations, usagePayload, "")
 			}
 
 			payload, marshalErr := json.Marshal(outEnv)
@@ -160,7 +185,23 @@ func main() {
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 
-	publishStartupState(nc, logger, cfg, mcpTools)
+	publishSysState(nc, logger, cfg, mcpTools, 0)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-ticker.C:
+				uptimeSec := int64(time.Since(startedAt).Seconds())
+				publishSysState(nc, logger, cfg, mcpTools, uptimeSec)
+			}
+		}
+	}()
 
 	logger.Info("core-go daemon started",
 		"nats_url", cfg.NATSURL,
@@ -191,9 +232,8 @@ func main() {
 	}
 }
 
-func publishStartupState(nc *nats.Conn, logger *slog.Logger, cfg config.Config, mcpTools []string) {
-	stateEnv := events.NewEnvelope("core-go-startup", "core-go/daemon", events.PriorityLow, map[string]any{
-		"status":              "ready",
+func publishSysState(nc *nats.Conn, logger *slog.Logger, cfg config.Config, mcpTools []string, uptimeSec int64) {
+	stateEnv := events.NewSysState("core-go", "core-go/daemon", "ready", uptimeSec, map[string]any{
 		"mode":                cfg.Mode,
 		"model":               cfg.Model,
 		"max_tool_iterations": cfg.MaxToolIterations,
@@ -201,10 +241,10 @@ func publishStartupState(nc *nats.Conn, logger *slog.Logger, cfg config.Config, 
 	})
 	data, err := json.Marshal(stateEnv)
 	if err != nil {
-		logger.Warn("failed to marshal startup state", "error", err)
+		logger.Warn("failed to marshal sys state", "error", err)
 		return
 	}
 	if err := nc.Publish(events.SubjectSysStateCore, data); err != nil {
-		logger.Warn("failed to publish startup state", "error", err)
+		logger.Warn("failed to publish sys state", "error", err)
 	}
 }

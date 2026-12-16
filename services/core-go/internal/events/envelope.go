@@ -100,17 +100,66 @@ func NewEnvelope(traceID, source string, priority Priority, payload map[string]a
 	}
 }
 
-// NewResponse constructs a jarvis.agent.response Envelope preserving the original trace_id.
-func NewResponse(traceID, text, model string, iterations int, errMsg string) Envelope {
+// UsagePayload reports token consumption for FinOps telemetry inside jarvis.agent.response.
+type UsagePayload struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// NewResponseChunk constructs an incremental jarvis.agent.response Envelope for sentence streaming.
+func NewResponseChunk(traceID, text, model string, seq, iterations int) Envelope {
 	payload := map[string]any{
 		"text":       text,
+		"seq":        seq,
+		"is_final":   false,
 		"model":      model,
 		"iterations": iterations,
+	}
+	return NewEnvelope(traceID, "core-go/agent", PriorityNormal, payload)
+}
+
+// NewResponseFinal constructs the final jarvis.agent.response Envelope preserving the original trace_id.
+func NewResponseFinal(traceID, text, model string, seq, iterations int, usage *UsagePayload, errMsg string) Envelope {
+	payload := map[string]any{
+		"text":       text,
+		"seq":        seq,
+		"is_final":   true,
+		"model":      model,
+		"iterations": iterations,
+	}
+	if usage != nil {
+		payload["usage"] = map[string]any{
+			"prompt_tokens":     usage.PromptTokens,
+			"completion_tokens": usage.CompletionTokens,
+			"total_tokens":      usage.TotalTokens,
+		}
 	}
 	if errMsg != "" {
 		payload["error"] = errMsg
 	}
 	return NewEnvelope(traceID, "core-go/agent", PriorityNormal, payload)
+}
+
+// NewResponse constructs a final jarvis.agent.response Envelope preserving the original trace_id.
+func NewResponse(traceID, text, model string, iterations int, errMsg string) Envelope {
+	return NewResponseFinal(traceID, text, model, 0, iterations, nil, errMsg)
+}
+
+// NewSysState constructs a standardized heartbeat/state Envelope for jarvis.sys.state.<svc>.
+func NewSysState(service, source, status string, uptimeSec int64, meta map[string]any) Envelope {
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+	payload := map[string]any{
+		"status":     status,
+		"service":    service,
+		"uptime_sec": uptimeSec,
+	}
+	for k, v := range meta {
+		payload[k] = v
+	}
+	return NewEnvelope(service+"-heartbeat", source, PriorityLow, payload)
 }
 
 func isValidTimestamp(ts string) bool {
