@@ -26,5 +26,57 @@
       "additionalProperties": true
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "Usage": {
+      "type": "object",
+      "description": "Contagem de tokens (FinOps) acumulada por trace_id.",
+      "properties": {
+        "prompt_tokens": { "type": "integer", "minimum": 0 },
+        "completion_tokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "AgentResponsePayload": {
+      "type": "object",
+      "description": "Payload de jarvis.agent.response (compatível com MVP e entrega incremental por frase V1.1).",
+      "properties": {
+        "text": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0, "default": 0 },
+        "is_final": { "type": "boolean", "default": true },
+        "model": { "type": "string" },
+        "iterations": { "type": "integer", "minimum": 0 },
+        "usage": { "$ref": "#/$defs/Usage" },
+        "error": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "AudioPlayPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.audio.play (apenas metadados; áudio PCM bruto nunca trafega no NATS).",
+      "required": ["audio_id", "sample_rate", "channels"],
+      "properties": {
+        "audio_id": { "type": "string", "description": "Identificador do clipe no gRPC AudioStore (ex: <trace_id>:<seq>)." },
+        "seq": { "type": "integer", "minimum": 0, "default": 0 },
+        "is_final": { "type": "boolean", "default": true },
+        "sample_rate": { "type": "integer", "minimum": 1 },
+        "channels": { "type": "integer", "minimum": 1 },
+        "duration_ms": { "type": "number", "minimum": 0 },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SysStatePayload": {
+      "type": "object",
+      "description": "Payload padronizado de heartbeat e estado em jarvis.sys.state.<svc>.",
+      "required": ["status", "service", "uptime_sec"],
+      "properties": {
+        "status": { "type": "string" },
+        "service": { "type": "string" },
+        "uptime_sec": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    }
+  }
 }
