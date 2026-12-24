@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -126,6 +127,32 @@ func main() {
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxConcurrentRequests)
+	tracker := agent.NewTraceTracker()
+
+	cancelSub, err := nc.Subscribe(events.SubjectAgentCancel, func(msg *nats.Msg) {
+		env, decErr := events.DecodeAndValidate(msg.Data)
+		if decErr != nil {
+			logger.Warn("rejected invalid nats envelope", "subject", msg.Subject, "error", decErr)
+			return
+		}
+		cancelReq, extErr := events.ExtractCancel(env)
+		if extErr != nil {
+			logger.Warn("rejected invalid agent.cancel payload", "trace_id", env.TraceID, "error", extErr)
+			return
+		}
+		cancelled := tracker.Cancel(cancelReq.TargetTraceID)
+		logger.Info("processed agent cancel",
+			"trace_id", env.TraceID,
+			"target_trace_id", cancelReq.TargetTraceID,
+			"reason", cancelReq.Reason,
+			"cancelled", cancelled,
+		)
+	})
+	if err != nil {
+		logger.Error("failed to subscribe to nats subject", "subject", events.SubjectAgentCancel, "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = cancelSub.Unsubscribe() }()
 
 	sub, err := nc.Subscribe(events.SubjectInputText, func(msg *nats.Msg) {
 		env, decErr := events.DecodeAndValidate(msg.Data)
@@ -162,9 +189,16 @@ func main() {
 				reqTimeout = 10 * time.Minute
 			}
 			reqCtx, cancel := context.WithTimeout(rootCtx, reqTimeout)
-			defer cancel()
+			unregister := tracker.Register(e.TraceID, cancel)
+			defer func() {
+				unregister()
+				cancel()
+			}()
 
 			res, handleErr := orch.HandleTextStream(reqCtx, e.TraceID, text, func(seq int, sentence, chunkModel string, iterations int) {
+				if reqCtx.Err() != nil {
+					return
+				}
 				if chunkModel == "" {
 					chunkModel = cfg.Model
 				}
@@ -191,6 +225,15 @@ func main() {
 
 			var outEnv events.Envelope
 			if handleErr != nil {
+				if errors.Is(handleErr, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+					logger.Info("agent request cancelled cleanly",
+						"trace_id", e.TraceID,
+						"model", model,
+						"iterations", res.Iterations,
+						"chunks", res.NextSeq,
+					)
+					return
+				}
 				logger.Error("failed to process input text",
 					"trace_id", e.TraceID,
 					"model", model,

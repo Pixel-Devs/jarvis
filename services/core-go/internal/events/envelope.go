@@ -15,6 +15,8 @@ const (
 	SubjectAgentResponse     = "jarvis.agent.response"
 	SubjectAgentConfirm      = "jarvis.agent.confirm"
 	SubjectAgentConfirmReply = "jarvis.agent.confirm.reply"
+	SubjectAudioWake         = "jarvis.audio.wake"
+	SubjectAgentCancel       = "jarvis.agent.cancel"
 	SubjectSysStateCore      = "jarvis.sys.state.core-go"
 )
 
@@ -85,6 +87,47 @@ func ExtractText(env Envelope) (string, error) {
 		return "", errors.New("payload.text must not be empty")
 	}
 	return trimmed, nil
+}
+
+// CancelPayload represents a validated jarvis.agent.cancel payload.
+type CancelPayload struct {
+	TargetTraceID string
+	Reason        string
+}
+
+// ExtractCancel extracts and validates target_trace_id and reason from a jarvis.agent.cancel Envelope.
+func ExtractCancel(env Envelope) (CancelPayload, error) {
+	rawTarget, ok := env.Payload["target_trace_id"]
+	if !ok {
+		return CancelPayload{}, errors.New("payload.target_trace_id is required")
+	}
+	target, ok := rawTarget.(string)
+	if !ok {
+		return CancelPayload{}, errors.New("payload.target_trace_id must be a string")
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return CancelPayload{}, errors.New("payload.target_trace_id must not be empty")
+	}
+
+	rawReason, ok := env.Payload["reason"]
+	if !ok {
+		return CancelPayload{}, errors.New("payload.reason is required")
+	}
+	reason, ok := rawReason.(string)
+	if !ok {
+		return CancelPayload{}, errors.New("payload.reason must be a string")
+	}
+	reason = strings.TrimSpace(reason)
+	switch reason {
+	case "barge_in", "user_stop", "new_input":
+		return CancelPayload{
+			TargetTraceID: target,
+			Reason:        reason,
+		}, nil
+	default:
+		return CancelPayload{}, fmt.Errorf("invalid payload.reason %q: must be barge_in, user_stop, or new_input", reason)
+	}
 }
 
 // NewEnvelope builds a valid Envelope with a UTC RFC3339Nano timestamp.

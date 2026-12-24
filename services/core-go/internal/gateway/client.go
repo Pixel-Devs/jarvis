@@ -232,6 +232,9 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
 
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return ChatResponse{}, err
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
 			continue
