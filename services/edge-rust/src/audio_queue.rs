@@ -20,6 +20,7 @@ enum AudioCmd {
 pub struct AudioPlayerHandle {
     cmd_tx: mpsc::UnboundedSender<AudioCmd>,
     current_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_trace: Arc<Mutex<Option<String>>>,
     speaking_rx: watch::Receiver<bool>,
 }
 
@@ -28,25 +29,32 @@ impl AudioPlayerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (speaking_tx, speaking_rx) = watch::channel(false);
         let current_cancel = Arc::new(Mutex::new(None));
+        let active_trace = Arc::new(Mutex::new(None));
         let cancel_slot = Arc::clone(&current_cancel);
+        let trace_slot = Arc::clone(&active_trace);
 
         tokio::spawn(run_audio_worker(
             grpc_url,
             playback_enabled,
             cmd_rx,
             cancel_slot,
+            trace_slot,
             speaking_tx,
         ));
 
         Self {
             cmd_tx,
             current_cancel,
+            active_trace,
             speaking_rx,
         }
     }
 
     pub fn activate_trace(&self, trace_id: String) {
         self.abort_current_playback();
+        if let Ok(mut guard) = self.active_trace.lock() {
+            *guard = Some(trace_id.clone());
+        }
         let _ = self.cmd_tx.send(AudioCmd::ActivateTrace(trace_id));
     }
 
@@ -62,7 +70,14 @@ impl AudioPlayerHandle {
 
     pub fn stop(&self) {
         self.abort_current_playback();
+        if let Ok(mut guard) = self.active_trace.lock() {
+            *guard = None;
+        }
         let _ = self.cmd_tx.send(AudioCmd::StopAll);
+    }
+
+    pub fn active_trace_id(&self) -> Option<String> {
+        self.active_trace.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -171,6 +186,7 @@ async fn run_audio_worker(
     playback_enabled: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCmd>,
     cancel_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    trace_slot: Arc<Mutex<Option<String>>>,
     speaking_tx: watch::Sender<bool>,
 ) {
     let mut state = QueueState::new();
@@ -181,6 +197,9 @@ async fn run_audio_worker(
             if !playback_enabled {
                 if meta.is_final {
                     state.reset(None);
+                    if let Ok(mut guard) = trace_slot.lock() {
+                        *guard = None;
+                    }
                 }
                 continue;
             }
@@ -215,6 +234,9 @@ async fn run_audio_worker(
                 state.reset(None);
             }
             if state.pending.is_empty() && state.active_trace.is_none() {
+                if let Ok(mut guard) = trace_slot.lock() {
+                    *guard = None;
+                }
                 let _ = speaking_tx.send(false);
             }
             continue;

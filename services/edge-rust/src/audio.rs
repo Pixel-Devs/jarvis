@@ -1,15 +1,19 @@
 use std::collections::VecDeque;
+use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
+use tokio::sync::mpsc;
+
+use crate::vad::VAD_FRAME_SAMPLES;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
-/// Downmixes multi-channel f32 audio and resamples linearly to 16 kHz mono signed 16-bit PCM.
-pub fn resample_to_16k_mono_i16(samples: &[f32], channels: usize, in_rate: u32) -> Vec<i16> {
+/// Downmixes multi-channel f32 audio and resamples linearly to 16 kHz mono f32.
+pub fn resample_to_16k_mono_f32(samples: &[f32], channels: usize, in_rate: u32) -> Vec<f32> {
     let ch = channels.max(1);
     let frames = samples.len() / ch;
     if frames == 0 || in_rate == 0 {
@@ -23,27 +27,143 @@ pub fn resample_to_16k_mono_i16(samples: &[f32], channels: usize, in_rate: u32) 
     }
 
     if in_rate == TARGET_SAMPLE_RATE || mono.len() == 1 {
-        return mono
-            .into_iter()
-            .map(|s| (s * i16::MAX as f32).round() as i16)
-            .collect();
+        return mono;
     }
 
-    let out_len = ((mono.len() as u64 * TARGET_SAMPLE_RATE as u64) / in_rate as u64).max(1) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    let last_idx = mono.len() - 1;
+    resample_mono_f32(&mono, in_rate, TARGET_SAMPLE_RATE)
+}
 
-    for i in 0..out_len {
-        let pos = (i as f64) * (in_rate as f64) / (TARGET_SAMPLE_RATE as f64);
-        let idx = (pos.floor() as usize).min(last_idx);
-        let frac = (pos - idx as f64) as f32;
-        let s0 = mono[idx];
-        let s1 = mono[(idx + 1).min(last_idx)];
-        let interp = s0 + (s1 - s0) * frac;
-        out.push((interp.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16);
+/// Downmixes multi-channel f32 audio and resamples linearly to 16 kHz mono signed 16-bit PCM.
+pub fn resample_to_16k_mono_i16(samples: &[f32], channels: usize, in_rate: u32) -> Vec<i16> {
+    resample_to_16k_mono_f32(samples, channels, in_rate)
+        .into_iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+        .collect()
+}
+
+/// Generates an in-memory ~120ms dual-tone chime (880Hz -> 1175Hz) at 16kHz LE PCM i16
+/// with smooth ~10ms fade-in/fade-out for immediate local wake acknowledgment.
+pub fn synthesize_wake_beep_pcm() -> Vec<u8> {
+    let total_samples = (TARGET_SAMPLE_RATE as usize * 120) / 1000; // 1920 samples (120ms)
+    let split = total_samples / 2;
+    let fade_samples = (TARGET_SAMPLE_RATE as usize * 10) / 1000; // 10ms fade
+    let mut pcm = Vec::with_capacity(total_samples);
+
+    for i in 0..total_samples {
+        let freq = if i < split { 880.0 } else { 1175.0 };
+        let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+        let raw = (2.0 * PI * freq * t).sin() * 0.28;
+
+        let env = if i < fade_samples {
+            i as f32 / fade_samples as f32
+        } else if i >= total_samples - fade_samples {
+            (total_samples - 1 - i) as f32 / fade_samples as f32
+        } else {
+            1.0
+        };
+        pcm.push((raw * env * i16::MAX as f32).round() as i16);
     }
 
-    out
+    pcm_i16_to_le_bytes(&pcm)
+}
+
+pub fn play_wake_beep_async(playback_enabled: bool) {
+    if !playback_enabled {
+        return;
+    }
+    let beep = synthesize_wake_beep_pcm();
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        let _ = play_pcm_i16(&beep, TARGET_SAMPLE_RATE, cancel);
+    });
+}
+
+pub struct ContinuousInputStream {
+    _stream: Stream,
+}
+
+impl ContinuousInputStream {
+    pub fn start(frame_tx: mpsc::Sender<Vec<f32>>) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or_else(|| "no default audio input device found".to_string())?;
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("failed to query default input config: {e}"))?;
+
+        let sample_format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let channels = config.channels.max(1) as usize;
+        let sample_rate = config.sample_rate.0.max(1);
+        let pending_16k = Arc::new(Mutex::new(Vec::<f32>::new()));
+
+        let push_samples = {
+            let pending = Arc::clone(&pending_16k);
+            let tx = frame_tx;
+            move |mono_chunk: &[f32]| {
+                let resampled = resample_to_16k_mono_f32(mono_chunk, channels, sample_rate);
+                if resampled.is_empty() {
+                    return;
+                }
+                if let Ok(mut buf) = pending.lock() {
+                    buf.extend_from_slice(&resampled);
+                    while buf.len() >= VAD_FRAME_SAMPLES {
+                        let frame: Vec<f32> = buf.drain(..VAD_FRAME_SAMPLES).collect();
+                        let _ = tx.try_send(frame);
+                    }
+                }
+            }
+        };
+
+        let err_fn = |err| eprintln!("continuous audio input error: {err}");
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                let cb = push_samples;
+                device.build_input_stream(
+                    &config,
+                    move |data: &[f32], _| cb(data),
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let cb = push_samples;
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let f: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                        cb(&f);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let cb = push_samples;
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u16], _| {
+                        let f: Vec<f32> = data
+                            .iter()
+                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
+                            .collect();
+                        cb(&f);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => return Err(format!("unsupported input sample format: {other:?}")),
+        }
+        .map_err(|e| format!("failed to build continuous input stream: {e}"))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("failed to start continuous input stream: {e}"))?;
+
+        Ok(Self { _stream: stream })
+    }
 }
 
 pub fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
@@ -283,5 +403,17 @@ mod tests {
         let bytes = pcm_i16_to_le_bytes(&src);
         let decoded = le_bytes_to_pcm_i16(&bytes);
         assert_eq!(decoded, src);
+    }
+
+    #[test]
+    fn synthesize_wake_beep_produces_clean_120ms_faded_tone() {
+        let bytes = synthesize_wake_beep_pcm();
+        let samples = le_bytes_to_pcm_i16(&bytes);
+        assert_eq!(samples.len(), 1920);
+        assert_eq!(samples[0], 0);
+        assert_eq!(samples[samples.len() - 1], 0);
+
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 2000 && peak < 15000, "unexpected beep peak: {peak}");
     }
 }

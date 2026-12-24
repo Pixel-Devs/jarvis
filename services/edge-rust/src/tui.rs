@@ -17,21 +17,28 @@ use ratatui::Terminal;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use crate::audio::{RecordingSession, TARGET_SAMPLE_RATE};
+use crate::audio::{
+    play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE,
+};
 use crate::audio_queue::AudioPlayerHandle;
 use crate::events::{
-    parse_agent_confirm, parse_agent_response, parse_sys_state, ConfirmDecision, ConfirmRequest,
-    Envelope, SUBJECT_AGENT_CONFIRM, SUBJECT_AGENT_CONFIRM_REPLY, SUBJECT_AGENT_RESPONSE,
-    SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_ALL,
+    parse_agent_confirm, parse_agent_response, parse_sys_state, CancelReason, ConfirmDecision,
+    ConfirmRequest, Envelope, SUBJECT_AGENT_CONFIRM, SUBJECT_AGENT_CONFIRM_REPLY,
+    SUBJECT_AGENT_RESPONSE, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_ALL,
 };
 use crate::grpc_client;
-use crate::AudioPlayEvent;
+use crate::handsfree::{HandsFreeAction, HandsFreeConfig, HandsFreeProcessor};
+use crate::vad::create_vad_engine;
+use crate::wake::create_wake_engine;
+use crate::{publish_agent_cancel, publish_audio_wake, AudioPlayEvent};
 
 const HEARTBEAT_STALE_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityState {
     Idle,
+    Listening,
+    Wake,
     Recording,
     Thinking,
     Streaming,
@@ -43,6 +50,8 @@ impl ActivityState {
     fn label(self) -> &'static str {
         match self {
             ActivityState::Idle => "[idle]",
+            ActivityState::Listening => "[listening]",
+            ActivityState::Wake => "[wake]",
             ActivityState::Recording => "[recording]",
             ActivityState::Thinking => "[thinking]",
             ActivityState::Streaming => "[streaming]",
@@ -54,6 +63,8 @@ impl ActivityState {
     fn color(self) -> Color {
         match self {
             ActivityState::Idle => Color::DarkGray,
+            ActivityState::Listening => Color::Blue,
+            ActivityState::Wake => Color::LightYellow,
             ActivityState::Recording => Color::Red,
             ActivityState::Thinking => Color::Yellow,
             ActivityState::Streaming => Color::Cyan,
@@ -150,6 +161,10 @@ struct TuiApp {
     recording: Option<RecordingSession>,
     status_note: Option<String>,
     pending_confirms: VecDeque<(ConfirmRequest, Instant)>,
+    handsfree_enabled: bool,
+    vad_engine_name: String,
+    handsfree_stream: Option<ContinuousInputStream>,
+    active_trace_id: Option<String>,
 }
 
 impl TuiApp {
@@ -167,6 +182,10 @@ impl TuiApp {
             recording: None,
             status_note: None,
             pending_confirms: VecDeque::new(),
+            handsfree_enabled: false,
+            vad_engine_name: "off".to_string(),
+            handsfree_stream: None,
+            active_trace_id: None,
         }
     }
 
@@ -264,7 +283,11 @@ impl TuiApp {
         self.auto_scroll = true;
         if self.recording.is_none() {
             self.activity = if is_final {
-                ActivityState::Idle
+                if self.handsfree_enabled {
+                    ActivityState::Listening
+                } else {
+                    ActivityState::Idle
+                }
             } else {
                 ActivityState::Streaming
             };
@@ -278,6 +301,8 @@ impl TuiApp {
             ActivityState::Recording
         } else if is_speaking {
             ActivityState::Speaking
+        } else if self.handsfree_enabled && self.activity == ActivityState::Idle {
+            ActivityState::Listening
         } else {
             self.activity
         }
@@ -301,7 +326,7 @@ impl TuiApp {
 pub async fn run_tui(
     client: async_nats::Client,
     grpc_url: String,
-    _playback_enabled: bool,
+    playback_enabled: bool,
     mut audio_rx: broadcast::Receiver<AudioPlayEvent>,
     audio_player: AudioPlayerHandle,
 ) -> Result<(), String> {
@@ -329,6 +354,8 @@ pub async fn run_tui(
     let mut app = TuiApp::new();
     let mut term_events = EventStream::new();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(128);
+    let mut handsfree_proc: Option<HandsFreeProcessor> = None;
     let mut render_tick = tokio::time::interval(Duration::from_millis(100));
 
     loop {
@@ -354,8 +381,11 @@ pub async fn run_tui(
                             continue;
                         }
                         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            audio_player.stop();
-                            app.status_note = Some("Audio stopped".to_string());
+                            stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                            continue;
+                        }
+                        if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx);
                             continue;
                         }
                         if !app.pending_confirms.is_empty() && app.input.is_empty() && key.modifiers == KeyModifiers::NONE {
@@ -403,8 +433,11 @@ pub async fn run_tui(
                                     break;
                                 }
                                 if matches!(text.as_str(), "/stop" | "/s") {
-                                    audio_player.stop();
-                                    app.status_note = Some("Audio stopped".to_string());
+                                    stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                                    continue;
+                                }
+                                if matches!(text.as_str(), "/handsfree" | "/hf") {
+                                    toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx);
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/ptt" | "/v") {
@@ -508,13 +541,88 @@ pub async fn run_tui(
                     match result {
                         Ok(transcript) => {
                             app.push_user_message(trace_id.clone(), format!("[stt] {transcript}"));
+                            app.active_trace_id = Some(trace_id.clone());
                             audio_player.activate_trace(trace_id);
                             app.activity = ActivityState::Thinking;
                             app.status_note = None;
                         }
                         Err(err) => {
-                            app.activity = ActivityState::Idle;
+                            app.activity = if app.handsfree_enabled {
+                                ActivityState::Listening
+                            } else {
+                                ActivityState::Idle
+                            };
                             app.status_note = Some(err);
+                        }
+                    }
+                }
+            }
+            maybe_frame = frame_rx.recv(), if app.handsfree_enabled => {
+                if let Some(frame) = maybe_frame {
+                    if let Some(proc) = handsfree_proc.as_mut() {
+                        let actions = proc.process_frame(&frame, speaking);
+                        for action in actions {
+                            match action {
+                                HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
+                                    play_wake_beep_async(playback_enabled);
+                                    if let Some(prev) = app.active_trace_id.take() {
+                                        let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
+                                    }
+                                    audio_player.stop();
+                                    app.active_trace_id = Some(trace_id.clone());
+                                    app.activity = ActivityState::Wake;
+                                    app.status_note = Some(format!("Wake detected ({keyword})"));
+                                    if let Err(err) = publish_audio_wake(&client, &trace_id, &keyword, confidence, engine).await {
+                                        app.status_note = Some(err);
+                                    }
+                                    app.activity = ActivityState::Recording;
+                                }
+                                HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
+                                    audio_player.stop();
+                                    if let Some(target) = app.active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
+                                        if let Err(err) = publish_agent_cancel(&client, &target, reason).await {
+                                            app.status_note = Some(err);
+                                        }
+                                    }
+                                    app.active_trace_id = Some(new_trace_id);
+                                    app.activity = ActivityState::Recording;
+                                    app.status_note = Some("Barge-in: listening to new command".to_string());
+                                }
+                                HandsFreeAction::UtteranceReady { trace_id, pcm_bytes } => {
+                                    app.activity = ActivityState::Thinking;
+                                    app.status_note = Some("Transcribing hands-free audio...".to_string());
+                                    let grpc = grpc_url.clone();
+                                    let tx = internal_tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = grpc_client::transcribe_pcm(
+                                            &grpc,
+                                            &trace_id,
+                                            pcm_bytes,
+                                            TARGET_SAMPLE_RATE as i32,
+                                        )
+                                        .await
+                                        .and_then(|tr| {
+                                            let trimmed = tr.text.trim().to_string();
+                                            if trimmed.is_empty() {
+                                                Err("STT returned empty transcript".to_string())
+                                            } else {
+                                                Ok(trimmed)
+                                            }
+                                        });
+                                        let _ = tx.send(InternalMsg::SttDone {
+                                            trace_id,
+                                            result: res,
+                                        });
+                                    });
+                                }
+                                HandsFreeAction::UtteranceDiscarded { trace_id } => {
+                                    if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
+                                        app.active_trace_id = None;
+                                    }
+                                    app.activity = ActivityState::Listening;
+                                    app.status_note = Some("Hands-free listening".to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -566,16 +674,76 @@ async fn resolve_pending_confirm(
     Ok(())
 }
 
+async fn stop_active_audio_and_cancel(
+    client: &async_nats::Client,
+    app: &mut TuiApp,
+    audio_player: &AudioPlayerHandle,
+) {
+    let target = app
+        .active_trace_id
+        .take()
+        .or_else(|| audio_player.active_trace_id());
+    audio_player.stop();
+    if let Some(tid) = target {
+        if let Err(err) = publish_agent_cancel(client, &tid, CancelReason::UserStop).await {
+            app.status_note = Some(format!("Audio stopped (cancel warning: {err})"));
+            return;
+        }
+    }
+    app.status_note = Some("Audio & active trace stopped".to_string());
+}
+
+fn toggle_handsfree(
+    app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
+    frame_tx: &mpsc::Sender<Vec<f32>>,
+) {
+    if app.handsfree_enabled {
+        app.handsfree_enabled = false;
+        app.handsfree_stream = None;
+        if let Some(proc) = handsfree_proc.as_mut() {
+            proc.reset();
+        }
+        app.activity = ActivityState::Idle;
+        app.status_note = Some("Hands-free disabled".to_string());
+        return;
+    }
+
+    match ContinuousInputStream::start(frame_tx.clone()) {
+        Ok(stream) => {
+            let (vad_engine, vad_warn) = create_vad_engine();
+            let (wake_engine, wake_warn) = create_wake_engine();
+            let proc = HandsFreeProcessor::new(vad_engine, wake_engine, HandsFreeConfig::from_env());
+            app.vad_engine_name = proc.vad_engine_name().to_string();
+            *handsfree_proc = Some(proc);
+            app.handsfree_stream = Some(stream);
+            app.handsfree_enabled = true;
+            app.activity = ActivityState::Listening;
+            app.status_note = vad_warn
+                .or(wake_warn)
+                .or_else(|| Some("Hands-free listening".to_string()));
+        }
+        Err(err) => {
+            app.handsfree_enabled = false;
+            app.status_note = Some(format!("Hands-free unavailable: {err}"));
+        }
+    }
+}
+
 async fn submit_prompt(
     client: &async_nats::Client,
     app: &mut TuiApp,
     audio_player: &AudioPlayerHandle,
     text: &str,
 ) -> Result<(), String> {
+    if let Some(prev) = app.active_trace_id.take() {
+        let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
+    }
     let env = Envelope::new_input_text(text);
     let trace_id = env.trace_id.clone();
     let payload = serde_json::to_vec(&env).map_err(|e| format!("serialize failed: {e}"))?;
 
+    app.active_trace_id = Some(trace_id.clone());
     audio_player.activate_trace(trace_id.clone());
     app.push_user_message(trace_id, text.to_string());
     app.activity = ActivityState::Thinking;
@@ -689,6 +857,13 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let (edge_lbl, edge_col) = app.service_badge("edge-rust");
     let activity = app.effective_activity(is_speaking);
 
+    let hf_label = if app.handsfree_enabled { "on" } else { "off" };
+    let hf_color = if app.handsfree_enabled {
+        Color::Green
+    } else {
+        Color::DarkGray
+    };
+
     let status_line = Line::from(vec![
         Span::styled(" core-go:", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(core_lbl, Style::default().fg(core_col)),
@@ -701,14 +876,16 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         Span::raw(" | "),
         Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(edge_lbl, Style::default().fg(edge_col)),
+        Span::raw(" | handsfree:"),
+        Span::styled(hf_label, Style::default().fg(hf_color)),
         Span::raw(format!(
-            " | model: {} | mode: {} ",
-            app.active_model, app.active_mode
+            " | vad: {} | model: {} | mode: {} ",
+            app.vad_engine_name, app.active_model, app.active_mode
         )),
     ]);
 
     let status_widget = Paragraph::new(status_line)
-        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.2 Status "));
+        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.3 Status "));
     f.render_widget(status_widget, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -810,7 +987,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let input_title = if let Some(note) = &app.status_note {
         format!(" Input ({note}) ")
     } else {
-        " Enter: send | Ctrl+R / /ptt: voice | Ctrl+S / /stop: mute | Ctrl+C / /quit ".to_string()
+        " Enter: send | Ctrl+H / /handsfree | Ctrl+R / /ptt | Ctrl+S / /stop | Ctrl+C / /quit "
+            .to_string()
     };
     let input_widget = Paragraph::new(format!("> {}", app.input))
         .block(Block::default().borders(Borders::ALL).title(input_title));
