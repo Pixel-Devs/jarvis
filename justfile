@@ -26,6 +26,12 @@ logs service="":
 pull-local-model model="qwen3:4b":
     docker exec -it jarvis-ollama ollama pull {{model}}
 
+# Baixa o modelo Silero VAD (ONNX) para escuta hands-free no edge-rust
+pull-voice-models:
+    mkdir -p .cache/jarvis/models
+    curl -fL "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx" -o .cache/jarvis/models/silero_vad.onnx
+    @echo "Saved .cache/jarvis/models/silero_vad.onnx"
+
 # Roda o edge-rust NATIVAMENTE no host (microfone + fone + CLI/TUI)
 edge:
     cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run
@@ -33,6 +39,10 @@ edge:
 # Abre a TUI interativa (ratatui) do edge-rust no host
 tui:
     cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run -- --tui
+
+# Inicia o edge-rust em modo hands-free contínuo (VAD + Wake Word + Barge-in)
+handsfree:
+    cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run -- --handsfree
 
 # Sobe o backend e já abre o edge-rust no terminal
 dev: up edge
