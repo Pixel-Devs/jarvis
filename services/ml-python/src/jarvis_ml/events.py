@@ -5,8 +5,11 @@ from typing import Any
 
 SUBJECT_INPUT_TEXT = "jarvis.input.text"
 SUBJECT_AGENT_RESPONSE = "jarvis.agent.response"
+SUBJECT_AGENT_CANCEL = "jarvis.agent.cancel"
 SUBJECT_AUDIO_PLAY = "jarvis.audio.play"
 SUBJECT_SYS_STATE_ML = "jarvis.sys.state.ml-python"
+
+VALID_CANCEL_REASONS = frozenset({"barge_in", "user_stop", "new_input"})
 
 
 def make_envelope(
@@ -140,3 +143,30 @@ def parse_agent_response(raw: bytes) -> AgentResponseChunk | None:
         seq=seq,
         is_final=is_final,
     )
+
+
+def parse_cancel_event(raw: bytes) -> tuple[str, str] | None:
+    try:
+        env = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(env, dict):
+        return None
+
+    payload = env.get("payload")
+    if not isinstance(payload, dict):
+        return None
+
+    target_trace_id = payload.get("target_trace_id")
+    if not isinstance(target_trace_id, str) or not target_trace_id.strip():
+        return None
+
+    reason = payload.get("reason")
+    if not isinstance(reason, str):
+        return None
+    clean_reason = reason.strip()
+    if clean_reason not in VALID_CANCEL_REASONS:
+        return None
+
+    return target_trace_id.strip(), clean_reason

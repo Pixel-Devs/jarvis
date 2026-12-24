@@ -10,6 +10,7 @@ from jarvis_ml.events import (
     make_input_text_envelope,
     make_sys_state_envelope,
     parse_agent_response,
+    parse_cancel_event,
 )
 from jarvis_ml.grpc_server import AudioPipelineServicer
 from jarvis_ml.main import TTSDispatcher
@@ -192,5 +193,85 @@ def test_tts_dispatcher_preserves_seq_order_and_no_pcm_in_nats():
         assert store.get("trace-seq-1:0") is not None
         assert store.get("trace-seq-1:1") is not None
         assert store.get("trace-seq-1:2") is None
+
+    asyncio.run(_run())
+
+
+def test_parse_cancel_event():
+    for reason in ("barge_in", "user_stop", "new_input"):
+        raw = json.dumps(
+            {
+                "trace_id": "evt-1",
+                "timestamp": "2026-12-24T19:00:00Z",
+                "source": "edge-rust/tui",
+                "priority": "high",
+                "payload": {"target_trace_id": "trace-abc", "reason": reason},
+            }
+        ).encode("utf-8")
+        assert parse_cancel_event(raw) == ("trace-abc", reason)
+
+    for bad_payload in (
+        {},
+        {"target_trace_id": "", "reason": "barge_in"},
+        {"target_trace_id": "trace-abc", "reason": "unknown"},
+    ):
+        raw = json.dumps({"trace_id": "evt", "payload": bad_payload}).encode("utf-8")
+        assert parse_cancel_event(raw) is None
+
+    assert parse_cancel_event(b"not-json") is None
+
+
+class _RecordingStubTTS:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def synthesize(self, text: str) -> tuple[bytes, int, int, float]:
+        self.calls.append(text)
+        if "First" in text:
+            time.sleep(0.04)
+        return f"pcm:{text}".encode(), 22050, 1, 100.0
+
+
+def test_tts_dispatcher_drops_cancelled_trace_and_preserves_other_traces():
+    async def _run():
+        store = AudioStore(max_items=32)
+        published: list[dict] = []
+        tts = _RecordingStubTTS()
+
+        async def publish_audio(raw: bytes) -> None:
+            published.append(json.loads(raw.decode("utf-8")))
+
+        dispatcher = TTSDispatcher(
+            tts,
+            store,
+            publish_audio,
+            logging.getLogger("test-tts-cancel"),
+            max_cancelled=2,
+        )
+
+        await dispatcher.enqueue(AgentResponseChunk("trace-a", "First.", seq=0, is_final=False))
+        await dispatcher.enqueue(AgentResponseChunk("trace-a", "Second.", seq=1, is_final=False))
+        await dispatcher.enqueue(AgentResponseChunk("trace-a", "Third.", seq=2, is_final=True))
+        await dispatcher.enqueue(AgentResponseChunk("trace-b", "Keep me.", seq=0, is_final=True))
+
+        # Let trace-a seq=0 enter synthesize, then cancel trace-a.
+        await asyncio.sleep(0.01)
+        dispatcher.cancel_trace("trace-a")
+        await dispatcher.enqueue(AgentResponseChunk("trace-a", "Late.", seq=3, is_final=True))
+        await dispatcher.wait_idle()
+
+        assert [p["trace_id"] for p in published] == ["trace-b"]
+        assert "Second." not in tts.calls
+        assert "Third." not in tts.calls
+        assert "Late." not in tts.calls
+        assert store.get("trace-a:0") is None
+        assert store.get("trace-b:0") is not None
+
+        # Verify bounded LRU eviction on cancelled_traces (max_cancelled=2).
+        dispatcher.cancel_trace("trace-c")
+        dispatcher.cancel_trace("trace-d")
+        assert dispatcher.is_cancelled("trace-a") is False
+        assert dispatcher.is_cancelled("trace-c") is True
+        assert dispatcher.is_cancelled("trace-d") is True
 
     asyncio.run(_run())
