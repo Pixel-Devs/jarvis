@@ -4,7 +4,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::events::WakeEngineKind;
-use crate::vad::{compute_rms, VAD_FRAME_SAMPLES};
+use crate::vad::{compute_rms, resolve_model_path, VAD_FRAME_SAMPLES};
 
 pub trait WakeWordEngine: Send {
     fn detect(&mut self, frame_16k: &[f32]) -> Option<f32>;
@@ -189,7 +189,8 @@ pub fn create_wake_engine_from_path(
         );
     };
 
-    match OrtWakeWord::try_load(path) {
+    let resolved = resolve_model_path(path);
+    match OrtWakeWord::try_load(&resolved) {
         Ok(engine) => (Box::new(engine), None),
         Err(reason) => (
             Box::new(VadFallbackWake::from_env()),

@@ -127,12 +127,12 @@ impl OrtSileroVad {
         let has_state = session.inputs().iter().any(|o| o.name() == "state");
         let schema = if has_state {
             SileroSchema::V5 {
-                state: vec![0.0; 2 * 1 * 128],
+                state: vec![0.0; 2 * 128],
             }
         } else {
             SileroSchema::V4 {
-                h: vec![0.0; 2 * 1 * 64],
-                c: vec![0.0; 2 * 1 * 64],
+                h: vec![0.0; 2 * 64],
+                c: vec![0.0; 2 * 64],
             }
         };
 
@@ -253,8 +253,25 @@ impl VadEngine for OrtSileroVad {
     }
 }
 
+pub fn resolve_model_path(path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    if let Ok(mut dir) = std::env::current_dir() {
+        while let Some(parent) = dir.parent() {
+            let candidate = parent.join(path);
+            if candidate.exists() {
+                return candidate;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn create_vad_engine_from_path(model_path: &Path) -> (Box<dyn VadEngine>, Option<String>) {
-    match OrtSileroVad::try_load(model_path) {
+    let resolved = resolve_model_path(model_path);
+    match OrtSileroVad::try_load(&resolved) {
         Ok(engine) => (Box::new(engine), None),
         Err(reason) => (
             Box::new(EnergyVad::from_env()),
@@ -301,5 +318,16 @@ mod tests {
         let (engine, warning) = create_vad_engine_from_path(missing);
         assert_eq!(engine.engine_name(), "energy");
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn resolve_model_path_finds_repo_root_relative_files_from_service_dir() {
+        // Running cargo test inside services/edge-rust should still resolve files at repo root.
+        let resolved = resolve_model_path(Path::new("justfile"));
+        assert!(
+            resolved.exists(),
+            "expected resolve_model_path to locate repo-root justfile, got {}",
+            resolved.display()
+        );
     }
 }

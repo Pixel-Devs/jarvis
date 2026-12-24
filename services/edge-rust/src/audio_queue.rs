@@ -76,6 +76,12 @@ impl AudioPlayerHandle {
         let _ = self.cmd_tx.send(AudioCmd::StopAll);
     }
 
+    pub fn stop_if_trace(&self, trace_id: &str) {
+        if self.active_trace_id().as_deref() == Some(trace_id) {
+            self.stop();
+        }
+    }
+
     pub fn active_trace_id(&self) -> Option<String> {
         self.active_trace.lock().ok().and_then(|g| g.clone())
     }
@@ -279,5 +285,78 @@ async fn play_chunk(
         Err(_) => {
             // Best-effort playback; avoid corrupting TUI stdout/stderr.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(seq: u64, is_final: bool) -> AudioPlayMeta {
+        AudioPlayMeta {
+            audio_id: format!("trace-1:{seq}"),
+            seq,
+            is_final,
+            sample_rate: 22_050,
+        }
+    }
+
+    #[test]
+    fn queue_state_keeps_trace_alive_for_non_empty_final_chunk() {
+        let mut q = QueueState::new();
+        q.apply(AudioCmd::ActivateTrace("trace-1".to_string()));
+        q.apply(AudioCmd::Enqueue {
+            trace_id: "trace-1".to_string(),
+            meta: meta(0, false),
+        });
+        // Non-empty final chunk at seq=1 means 2 audio clips expected (0 and 1).
+        q.apply(AudioCmd::MarkFinalSeq {
+            trace_id: "trace-1".to_string(),
+            final_seq: 2,
+        });
+
+        let first = q.pop_next_ready().expect("seq 0 should pop");
+        assert_eq!(first.1.seq, 0);
+
+        // Before seq=1 arrives, active_trace must remain set so seq=1 is not dropped.
+        assert!(q.pop_next_ready().is_none());
+        assert_eq!(q.active_trace.as_deref(), Some("trace-1"));
+
+        q.apply(AudioCmd::Enqueue {
+            trace_id: "trace-1".to_string(),
+            meta: meta(1, true),
+        });
+        let second = q.pop_next_ready().expect("seq 1 should pop");
+        assert_eq!(second.1.seq, 1);
+        assert!(second.1.is_final);
+    }
+
+    #[test]
+    fn queue_state_closes_trace_after_empty_final_marker_and_stop_all() {
+        let mut q = QueueState::new();
+        q.apply(AudioCmd::ActivateTrace("trace-2".to_string()));
+        q.apply(AudioCmd::Enqueue {
+            trace_id: "trace-2".to_string(),
+            meta: meta(0, false),
+        });
+        // Empty final marker at seq=1 means only seq 0 is expected.
+        q.apply(AudioCmd::MarkFinalSeq {
+            trace_id: "trace-2".to_string(),
+            final_seq: 1,
+        });
+
+        let first = q.pop_next_ready().expect("seq 0 should pop");
+        assert_eq!(first.1.seq, 0);
+        assert!(q.pop_next_ready().is_none());
+        assert_eq!(q.active_trace, None);
+
+        // StopAll drops pending items and ignores subsequent stale enqueues.
+        q.apply(AudioCmd::ActivateTrace("trace-3".to_string()));
+        q.apply(AudioCmd::StopAll);
+        q.apply(AudioCmd::Enqueue {
+            trace_id: "trace-3".to_string(),
+            meta: meta(0, true),
+        });
+        assert!(q.pop_next_ready().is_none());
     }
 }

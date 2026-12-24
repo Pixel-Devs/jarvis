@@ -275,3 +275,34 @@ def test_tts_dispatcher_drops_cancelled_trace_and_preserves_other_traces():
         assert dispatcher.is_cancelled("trace-d") is True
 
     asyncio.run(_run())
+
+
+def test_tts_dispatcher_cancel_wakes_idle_worker_immediately():
+    async def _run():
+        store = AudioStore(max_items=8)
+        published: list[dict] = []
+
+        async def publish_audio(raw: bytes) -> None:
+            published.append(json.loads(raw.decode("utf-8")))
+
+        dispatcher = TTSDispatcher(
+            _RecordingStubTTS(),
+            store,
+            publish_audio,
+            logging.getLogger("test-tts-wake"),
+            idle_timeout_sec=60.0,
+        )
+
+        # Enqueue a non-final chunk so the worker finishes seq=0 and waits for seq=1.
+        await dispatcher.enqueue(AgentResponseChunk("trace-wait", "Hello.", seq=0, is_final=False))
+        await asyncio.sleep(0.05)
+
+        start = time.monotonic()
+        assert dispatcher.cancel_trace("trace-wait") is True
+        await asyncio.wait_for(dispatcher.wait_idle(), timeout=1.0)
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 0.5
+        assert len(published) == 1
+
+    asyncio.run(_run())

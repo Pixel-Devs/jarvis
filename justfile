@@ -34,15 +34,15 @@ pull-voice-models:
 
 # Roda o edge-rust NATIVAMENTE no host (microfone + fone + CLI/TUI)
 edge:
-    cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run
+    NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run --manifest-path services/edge-rust/Cargo.toml
 
 # Abre a TUI interativa (ratatui) do edge-rust no host
 tui:
-    cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run -- --tui
+    NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run --manifest-path services/edge-rust/Cargo.toml -- --tui
 
 # Inicia o edge-rust em modo hands-free contínuo (VAD + Wake Word + Barge-in)
 handsfree:
-    cd services/edge-rust && NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run -- --handsfree
+    NATS_URL=nats://127.0.0.1:4222 ML_GRPC_URL=http://127.0.0.1:50051 cargo run --manifest-path services/edge-rust/Cargo.toml -- --handsfree
 
 # Sobe o backend e já abre o edge-rust no terminal
 dev: up edge

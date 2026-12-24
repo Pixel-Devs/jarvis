@@ -87,7 +87,7 @@ class TTSDispatcher:
         self._idle_timeout_sec = idle_timeout_sec
         self._max_cancelled = max(1, max_cancelled)
         self._cancelled_ttl_sec = cancelled_ttl_sec
-        self._queues: dict[str, asyncio.Queue[AgentResponseChunk]] = {}
+        self._queues: dict[str, asyncio.Queue[AgentResponseChunk | None]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._cancelled_traces: OrderedDict[str, float] = OrderedDict()
 
@@ -119,6 +119,9 @@ class TTSDispatcher:
                     drained = True
                 except asyncio.QueueEmpty:
                     break
+            # Wake up a worker blocked on queue.get() so it exits immediately
+            # instead of waiting for idle_timeout_sec (60s).
+            queue.put_nowait(None)
 
         worker = self._workers.get(trace_id)
         return drained or (worker is not None and not worker.done())
@@ -136,7 +139,7 @@ class TTSDispatcher:
         await queue.put(chunk)
 
     async def _run_trace_worker(
-        self, trace_id: str, queue: asyncio.Queue[AgentResponseChunk]
+        self, trace_id: str, queue: asyncio.Queue[AgentResponseChunk | None]
     ) -> None:
         try:
             while True:
@@ -148,6 +151,8 @@ class TTSDispatcher:
                     break
 
                 try:
+                    if chunk is None:
+                        break
                     if not self.is_cancelled(trace_id) and chunk.text:
                         await self._process_chunk(chunk)
                 finally:

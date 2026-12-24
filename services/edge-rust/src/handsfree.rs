@@ -66,7 +66,7 @@ impl HandsFreeConfig {
     }
 
     fn silence_frames(&self) -> usize {
-        ((self.silence_ms + VAD_FRAME_MS - 1) / VAD_FRAME_MS).max(1) as usize
+        self.silence_ms.div_ceil(VAD_FRAME_MS).max(1) as usize
     }
 
     fn max_recording_frames(&self) -> usize {
@@ -202,7 +202,10 @@ impl HandsFreeProcessor {
                 let trace_id = Uuid::now_v7().to_string();
                 let keyword = self.wake.keyword().to_string();
                 let engine = self.wake.engine_kind();
-                self.begin_recording(trace_id.clone(), false);
+                // In energy-fallback mode there is no separate wake keyword: the triggering
+                // frames already belong to the user's utterance (copied via pre_roll).
+                let saw_speech_already = engine == WakeEngineKind::Energy;
+                self.begin_recording(trace_id.clone(), saw_speech_already);
                 actions.push(HandsFreeAction::WakeDetected {
                     trace_id,
                     keyword,
@@ -378,5 +381,93 @@ mod tests {
             }
         ));
         assert_eq!(proc.state(), HandsFreeState::Recording);
+    }
+
+    #[test]
+    fn energy_wake_preserves_short_utterance_without_extra_post_wake_speech() {
+        let vad = Box::new(EnergyVad::new(0.02, 2, 1));
+        let wake = Box::new(VadFallbackWake::new("jarvis".to_string(), 0.02, 4));
+        let cfg = HandsFreeConfig {
+            silence_ms: 128, // 4 frames
+            max_utterance_secs: 10,
+            barge_in_enabled: true,
+            barge_in_frames: 4,
+            barge_in_rms_threshold: 0.045,
+        };
+        let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
+
+        let speech = vec![0.06f32; VAD_FRAME_SAMPLES];
+        let silence = vec![0.0f32; VAD_FRAME_SAMPLES];
+
+        // 4 speech frames (~128ms) trigger Energy wake; user then stops speaking immediately.
+        for _ in 0..3 {
+            assert!(proc.process_frame(&speech, false).is_empty());
+        }
+        let wake_acts = proc.process_frame(&speech, false);
+        assert!(matches!(wake_acts.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+
+        // Silence should endpoint promptly and emit UtteranceReady instead of discarding.
+        let mut ready = false;
+        for _ in 0..10 {
+            let acts = proc.process_frame(&silence, false);
+            if matches!(acts.as_slice(), [HandsFreeAction::UtteranceReady { .. }]) {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "expected short utterance to emit UtteranceReady");
+    }
+
+    struct StubOrtWake {
+        armed: bool,
+    }
+
+    impl WakeWordEngine for StubOrtWake {
+        fn detect(&mut self, _frame_16k: &[f32]) -> Option<f32> {
+            if self.armed {
+                self.armed = false;
+                Some(0.95)
+            } else {
+                None
+            }
+        }
+
+        fn reset(&mut self) {}
+
+        fn keyword(&self) -> &str {
+            "jarvis"
+        }
+
+        fn engine_kind(&self) -> WakeEngineKind {
+            WakeEngineKind::Ort
+        }
+    }
+
+    #[test]
+    fn ort_wake_discards_when_user_says_nothing_after_keyword() {
+        let vad = Box::new(EnergyVad::new(0.02, 2, 1));
+        let wake = Box::new(StubOrtWake { armed: true });
+        let cfg = HandsFreeConfig::default();
+        let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
+        let silence = vec![0.0f32; VAD_FRAME_SAMPLES];
+
+        let wake_acts = proc.process_frame(&silence, false);
+        assert!(matches!(
+            wake_acts.as_slice(),
+            [HandsFreeAction::WakeDetected {
+                engine: WakeEngineKind::Ort,
+                ..
+            }]
+        ));
+
+        let mut discarded = false;
+        for _ in 0..(NO_SPEECH_TIMEOUT_FRAMES + 2) {
+            let acts = proc.process_frame(&silence, false);
+            if matches!(acts.as_slice(), [HandsFreeAction::UtteranceDiscarded { .. }]) {
+                discarded = true;
+                break;
+            }
+        }
+        assert!(discarded, "expected UtteranceDiscarded when silent after Ort wake");
     }
 }

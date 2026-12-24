@@ -208,6 +208,9 @@ async fn run_handsfree_loop(
                         }
                         HandsFreeAction::UtteranceReady { trace_id, pcm_bytes } => {
                             println!("[stt | trace={trace_id}] transcribing {} bytes...", pcm_bytes.len());
+                            // Activate trace before gRPC TranscribeStream because ml-python publishes
+                            // jarvis.input.text before returning TranscriptResponse.
+                            audio_player.activate_trace(trace_id.clone());
                             let grpc = grpc_url.clone();
                             let tx = stt_tx.clone();
                             tokio::spawn(async move {
@@ -233,22 +236,24 @@ async fn run_handsfree_loop(
                             if active_trace_id.as_deref() == Some(trace_id.as_str()) {
                                 active_trace_id = None;
                             }
+                            audio_player.stop_if_trace(&trace_id);
                         }
                     }
                 }
             }
             maybe_stt = stt_rx.recv() => {
                 if let Some((trace_id, res)) = maybe_stt {
+                    if active_trace_id.as_deref() != Some(trace_id.as_str()) {
+                        continue;
+                    }
                     match res {
                         Ok(text) => {
                             println!("you [{trace_id}]> {text}");
-                            audio_player.activate_trace(trace_id);
                         }
                         Err(err) => {
                             eprintln!("[stt | trace={trace_id}] {err}");
-                            if active_trace_id.as_deref() == Some(trace_id.as_str()) {
-                                active_trace_id = None;
-                            }
+                            active_trace_id = None;
+                            audio_player.stop_if_trace(&trace_id);
                         }
                     }
                 }
@@ -258,7 +263,14 @@ async fn run_handsfree_loop(
                     if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
                         if active_trace_id.as_deref() == Some(env.trace_id.as_str()) {
                             if reply.is_final {
-                                audio_player.mark_final_seq(env.trace_id.clone(), reply.seq);
+                                let expected_audio_count =
+                                    if reply.text.trim().is_empty() || reply.error.is_some() {
+                                        reply.seq
+                                    } else {
+                                        reply.seq + 1
+                                    };
+                                audio_player
+                                    .mark_final_seq(env.trace_id.clone(), expected_audio_count);
                             }
                             if !reply.text.trim().is_empty() || reply.error.is_some() {
                                 print_reply(&env.trace_id, &reply);

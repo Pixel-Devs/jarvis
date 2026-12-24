@@ -266,6 +266,10 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 
 		roWG.Wait()
 
+		if err := ctx.Err(); err != nil {
+			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, err
+		}
+
 		for i, tc := range msg.ToolCalls {
 			messages = append(messages, gateway.Message{
 				Role:       "tool",

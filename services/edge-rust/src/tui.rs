@@ -33,6 +33,7 @@ use crate::wake::create_wake_engine;
 use crate::{publish_agent_cancel, publish_audio_wake, AudioPlayEvent};
 
 const HEARTBEAT_STALE_SECS: u64 = 25;
+const MAX_CANCELLED_TRACES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityState {
@@ -165,6 +166,7 @@ struct TuiApp {
     vad_engine_name: String,
     handsfree_stream: Option<ContinuousInputStream>,
     active_trace_id: Option<String>,
+    cancelled_traces: VecDeque<String>,
 }
 
 impl TuiApp {
@@ -186,7 +188,22 @@ impl TuiApp {
             vad_engine_name: "off".to_string(),
             handsfree_stream: None,
             active_trace_id: None,
+            cancelled_traces: VecDeque::with_capacity(MAX_CANCELLED_TRACES),
         }
+    }
+
+    fn mark_cancelled(&mut self, trace_id: String) {
+        if trace_id.is_empty() || self.is_cancelled(&trace_id) {
+            return;
+        }
+        if self.cancelled_traces.len() >= MAX_CANCELLED_TRACES {
+            self.cancelled_traces.pop_front();
+        }
+        self.cancelled_traces.push_back(trace_id);
+    }
+
+    fn is_cancelled(&self, trace_id: &str) -> bool {
+        self.cancelled_traces.iter().any(|t| t == trace_id)
     }
 
     fn push_system_note(&mut self, trace_id: String, text: String) {
@@ -242,6 +259,13 @@ impl TuiApp {
         error: Option<String>,
         is_final: bool,
     ) {
+        if self.is_cancelled(&trace_id) {
+            return;
+        }
+
+        let is_active_trace = self.active_trace_id.is_none()
+            || self.active_trace_id.as_deref() == Some(trace_id.as_str());
+
         if let Some(m) = &model {
             if !m.is_empty() {
                 self.active_model = m.clone();
@@ -281,7 +305,8 @@ impl TuiApp {
         }
 
         self.auto_scroll = true;
-        if self.recording.is_none() {
+        if is_active_trace && self.recording.is_none() && self.activity != ActivityState::Recording
+        {
             self.activity = if is_final {
                 if self.handsfree_enabled {
                     ActivityState::Listening
@@ -373,11 +398,11 @@ pub async fn run_tui(
                 match maybe_term {
                     Some(Ok(TermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
                         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            audio_player.stop();
+                            stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
                             break;
                         }
                         if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            toggle_ptt(&mut app, &grpc_url, &audio_player, &internal_tx);
+                            toggle_ptt(&client, &mut app, &mut handsfree_proc, &grpc_url, &audio_player, &internal_tx).await;
                             continue;
                         }
                         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -429,7 +454,7 @@ pub async fn run_tui(
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/quit" | "/exit") {
-                                    audio_player.stop();
+                                    stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
                                     break;
                                 }
                                 if matches!(text.as_str(), "/stop" | "/s") {
@@ -441,7 +466,7 @@ pub async fn run_tui(
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/ptt" | "/v") {
-                                    toggle_ptt(&mut app, &grpc_url, &audio_player, &internal_tx);
+                                    toggle_ptt(&client, &mut app, &mut handsfree_proc, &grpc_url, &audio_player, &internal_tx).await;
                                     continue;
                                 }
                                 if text == "/approve" {
@@ -492,8 +517,18 @@ pub async fn run_tui(
             maybe_resp = resp_sub.next() => {
                 if let Some(msg) = maybe_resp {
                     if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
+                        if app.is_cancelled(&env.trace_id) {
+                            continue;
+                        }
                         if reply.is_final {
-                            audio_player.mark_final_seq(env.trace_id.clone(), reply.seq);
+                            let expected_audio_count =
+                                if reply.text.trim().is_empty() || reply.error.is_some() {
+                                    reply.seq
+                                } else {
+                                    reply.seq + 1
+                                };
+                            audio_player
+                                .mark_final_seq(env.trace_id.clone(), expected_audio_count);
                         }
                         app.apply_agent_chunk(
                             env.trace_id,
@@ -538,15 +573,25 @@ pub async fn run_tui(
             }
             maybe_internal = internal_rx.recv() => {
                 if let Some(InternalMsg::SttDone { trace_id, result }) = maybe_internal {
+                    if !trace_id.is_empty()
+                        && (app.is_cancelled(&trace_id)
+                            || app.active_trace_id.as_deref() != Some(trace_id.as_str()))
+                    {
+                        continue;
+                    }
                     match result {
                         Ok(transcript) => {
-                            app.push_user_message(trace_id.clone(), format!("[stt] {transcript}"));
-                            app.active_trace_id = Some(trace_id.clone());
-                            audio_player.activate_trace(trace_id);
+                            app.push_user_message(trace_id, format!("[stt] {transcript}"));
                             app.activity = ActivityState::Thinking;
                             app.status_note = None;
                         }
                         Err(err) => {
+                            if !trace_id.is_empty() {
+                                if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
+                                    app.active_trace_id = None;
+                                }
+                                audio_player.stop_if_trace(&trace_id);
+                            }
                             app.activity = if app.handsfree_enabled {
                                 ActivityState::Listening
                             } else {
@@ -566,6 +611,7 @@ pub async fn run_tui(
                                 HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
                                     play_wake_beep_async(playback_enabled);
                                     if let Some(prev) = app.active_trace_id.take() {
+                                        app.mark_cancelled(prev.clone());
                                         let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
                                     }
                                     audio_player.stop();
@@ -580,6 +626,7 @@ pub async fn run_tui(
                                 HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
                                     audio_player.stop();
                                     if let Some(target) = app.active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
+                                        app.mark_cancelled(target.clone());
                                         if let Err(err) = publish_agent_cancel(&client, &target, reason).await {
                                             app.status_note = Some(err);
                                         }
@@ -591,6 +638,9 @@ pub async fn run_tui(
                                 HandsFreeAction::UtteranceReady { trace_id, pcm_bytes } => {
                                     app.activity = ActivityState::Thinking;
                                     app.status_note = Some("Transcribing hands-free audio...".to_string());
+                                    // Activate trace before gRPC TranscribeStream so fast audio.play events
+                                    // arriving before TranscriptResponse are never dropped.
+                                    audio_player.activate_trace(trace_id.clone());
                                     let grpc = grpc_url.clone();
                                     let tx = internal_tx.clone();
                                     tokio::spawn(async move {
@@ -619,6 +669,7 @@ pub async fn run_tui(
                                     if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
                                         app.active_trace_id = None;
                                     }
+                                    audio_player.stop_if_trace(&trace_id);
                                     app.activity = ActivityState::Listening;
                                     app.status_note = Some("Hands-free listening".to_string());
                                 }
@@ -685,12 +736,29 @@ async fn stop_active_audio_and_cancel(
         .or_else(|| audio_player.active_trace_id());
     audio_player.stop();
     if let Some(tid) = target {
+        app.mark_cancelled(tid.clone());
         if let Err(err) = publish_agent_cancel(client, &tid, CancelReason::UserStop).await {
             app.status_note = Some(format!("Audio stopped (cancel warning: {err})"));
             return;
         }
     }
+    if app.recording.is_none() {
+        app.activity = if app.handsfree_enabled {
+            ActivityState::Listening
+        } else {
+            ActivityState::Idle
+        };
+    }
     app.status_note = Some("Audio & active trace stopped".to_string());
+}
+
+fn disable_handsfree(app: &mut TuiApp, handsfree_proc: &mut Option<HandsFreeProcessor>) {
+    app.handsfree_enabled = false;
+    app.handsfree_stream = None;
+    app.vad_engine_name = "off".to_string();
+    if let Some(proc) = handsfree_proc.as_mut() {
+        proc.reset();
+    }
 }
 
 fn toggle_handsfree(
@@ -699,13 +767,14 @@ fn toggle_handsfree(
     frame_tx: &mpsc::Sender<Vec<f32>>,
 ) {
     if app.handsfree_enabled {
-        app.handsfree_enabled = false;
-        app.handsfree_stream = None;
-        if let Some(proc) = handsfree_proc.as_mut() {
-            proc.reset();
-        }
+        disable_handsfree(app, handsfree_proc);
         app.activity = ActivityState::Idle;
         app.status_note = Some("Hands-free disabled".to_string());
+        return;
+    }
+
+    if app.recording.is_some() {
+        app.status_note = Some("Stop PTT recording before enabling hands-free".to_string());
         return;
     }
 
@@ -737,6 +806,7 @@ async fn submit_prompt(
     text: &str,
 ) -> Result<(), String> {
     if let Some(prev) = app.active_trace_id.take() {
+        app.mark_cancelled(prev.clone());
         let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
     }
     let env = Envelope::new_input_text(text);
@@ -760,13 +830,18 @@ async fn submit_prompt(
     Ok(())
 }
 
-fn toggle_ptt(
+async fn toggle_ptt(
+    client: &async_nats::Client,
     app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
     grpc_url: &str,
     audio_player: &AudioPlayerHandle,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     if let Some(session) = app.recording.take() {
+        let trace_id = Uuid::now_v7().to_string();
+        app.active_trace_id = Some(trace_id.clone());
+        audio_player.activate_trace(trace_id.clone());
         app.activity = ActivityState::Thinking;
         app.status_note = Some("Transcribing audio...".to_string());
         let stopped = session.stop();
@@ -775,39 +850,37 @@ fn toggle_ptt(
         tokio::spawn(async move {
             let res = match stopped {
                 Ok(pcm) if pcm.is_empty() => Err("no audio captured".to_string()),
-                Ok(pcm) => {
-                    let trace_id = Uuid::now_v7().to_string();
-                    match grpc_client::transcribe_pcm(
-                        &grpc,
-                        &trace_id,
-                        pcm,
-                        TARGET_SAMPLE_RATE as i32,
-                    )
-                    .await
-                    {
-                        Ok(tr) if tr.text.trim().is_empty() => {
-                            Err("STT returned empty transcript".to_string())
-                        }
-                        Ok(tr) => {
-                            let _ = tx.send(InternalMsg::SttDone {
-                                trace_id,
-                                result: Ok(tr.text.trim().to_string()),
-                            });
-                            return;
-                        }
-                        Err(e) => Err(e),
+                Ok(pcm) => match grpc_client::transcribe_pcm(
+                    &grpc,
+                    &trace_id,
+                    pcm,
+                    TARGET_SAMPLE_RATE as i32,
+                )
+                .await
+                {
+                    Ok(tr) if tr.text.trim().is_empty() => {
+                        Err("STT returned empty transcript".to_string())
                     }
-                }
+                    Ok(tr) => Ok(tr.text.trim().to_string()),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             let _ = tx.send(InternalMsg::SttDone {
-                trace_id: String::new(),
+                trace_id,
                 result: res,
             });
         });
         return;
     }
 
+    if app.handsfree_enabled {
+        disable_handsfree(app, handsfree_proc);
+    }
+    if let Some(prev) = app.active_trace_id.take() {
+        app.mark_cancelled(prev.clone());
+        let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
+    }
     audio_player.stop();
     match RecordingSession::start() {
         Ok(session) => {
@@ -1021,5 +1094,38 @@ mod tests {
         assert_eq!(short_trace_id("1234567"), "1234567");
         assert_eq!(short_trace_id("12345678"), "12345678");
         assert_eq!(short_trace_id("áéíóú12345678"), "12345678");
+    }
+
+    #[test]
+    fn cancelled_trace_chunks_are_ignored_and_do_not_clobber_recording_state() {
+        let mut app = TuiApp::new();
+        app.handsfree_enabled = true;
+        app.active_trace_id = Some("trace-new".to_string());
+        app.activity = ActivityState::Recording;
+        app.mark_cancelled("trace-old".to_string());
+
+        app.apply_agent_chunk(
+            "trace-old".to_string(),
+            0,
+            "stale response".to_string(),
+            Some("jarvis-fast".to_string()),
+            None,
+            true,
+        );
+
+        assert!(app.entries.is_empty(), "cancelled trace chunk must be ignored");
+        assert_eq!(app.activity, ActivityState::Recording);
+
+        // Even an uncancelled non-active trace must not clobber active Recording state.
+        app.apply_agent_chunk(
+            "trace-other".to_string(),
+            0,
+            "background notice".to_string(),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.activity, ActivityState::Recording);
     }
 }
