@@ -53,8 +53,8 @@ func (r *Registry) Register(serverName string, p Provider) error {
 		r.byTool[n] = p
 	}
 	r.providers = append(r.providers, p)
-	r.toolNames = append(r.toolNames, names...)
 	r.toolDefs = append(r.toolDefs, p.ListTools()...)
+	r.toolDefs, r.toolNames = canonicalizeAndSortTools(r.toolDefs)
 	return nil
 }
 

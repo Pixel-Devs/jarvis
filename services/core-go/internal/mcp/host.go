@@ -78,19 +78,18 @@ func initMCPClient(ctx context.Context, c *client.Client) (*Host, error) {
 		return nil, fmt.Errorf("list mcp tools: %w", err)
 	}
 
-	defs := make([]any, 0, len(toolsRes.Tools))
-	names := make([]string, 0, len(toolsRes.Tools))
+	rawDefs := make([]any, 0, len(toolsRes.Tools))
 	for _, t := range toolsRes.Tools {
-		names = append(names, t.Name)
-		defs = append(defs, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  t.InputSchema,
+		rawDefs = append(rawDefs, ToolDefinition{
+			Type: "function",
+			Function: FunctionDefinition{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  canonicalizeParameters(t.InputSchema),
 			},
 		})
 	}
+	defs, names := canonicalizeAndSortTools(rawDefs)
 
 	return &Host{
 		client:    c,
