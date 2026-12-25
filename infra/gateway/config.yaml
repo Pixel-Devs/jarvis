@@ -19,6 +19,9 @@ router_settings:
   num_retries: 1
   timeout: 180
 
+litellm_settings:
+  drop_params: true
+
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   max_budget: 5.0          # Teto de segurança em USD
