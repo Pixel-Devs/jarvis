@@ -33,28 +33,58 @@ func NewRegistry() *Registry {
 	}
 }
 
-// Register adds an MCP provider and indexes its tool definitions.
+// Register adds an MCP provider, validates canonical tool definitions (rejecting empty,
+// malformed, mismatched, or duplicate names), and keeps ListTools/ToolNames sorted.
 func (r *Registry) Register(serverName string, p Provider) error {
 	if p == nil {
 		return fmt.Errorf("mcp provider %q is nil", serverName)
 	}
 
+	providerDefs, providerNames, err := canonicalizeAndSortTools(p.ListTools())
+	if err != nil {
+		return fmt.Errorf("invalid tools from server %q: %w", serverName, err)
+	}
+
+	declaredNames := p.ToolNames()
+	declaredSet := make(map[string]struct{}, len(declaredNames))
+	for _, rawName := range declaredNames {
+		if _, dup := declaredSet[rawName]; dup {
+			return fmt.Errorf("duplicate mcp tool %q declared by server %q", rawName, serverName)
+		}
+		declaredSet[rawName] = struct{}{}
+	}
+	if len(declaredSet) != len(providerNames) {
+		return fmt.Errorf("server %q ToolNames (%d) does not match ListTools (%d)", serverName, len(declaredSet), len(providerNames))
+	}
+	for _, n := range providerNames {
+		if _, ok := declaredSet[n]; !ok {
+			return fmt.Errorf("server %q ListTools entry %q missing from ToolNames", serverName, n)
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	names := p.ToolNames()
-	for _, n := range names {
+	for _, n := range providerNames {
 		if _, exists := r.byTool[n]; exists {
 			return fmt.Errorf("duplicate mcp tool %q from server %q", n, serverName)
 		}
 	}
 
-	for _, n := range names {
+	combinedDefs := make([]any, 0, len(r.toolDefs)+len(providerDefs))
+	combinedDefs = append(combinedDefs, r.toolDefs...)
+	combinedDefs = append(combinedDefs, providerDefs...)
+	sortedDefs, sortedNames, err := canonicalizeAndSortTools(combinedDefs)
+	if err != nil {
+		return fmt.Errorf("merge tools from server %q: %w", serverName, err)
+	}
+
+	for _, n := range providerNames {
 		r.byTool[n] = p
 	}
 	r.providers = append(r.providers, p)
-	r.toolNames = append(r.toolNames, names...)
-	r.toolDefs = append(r.toolDefs, p.ListTools()...)
+	r.toolDefs = sortedDefs
+	r.toolNames = sortedNames
 	return nil
 }
 
@@ -62,9 +92,7 @@ func (r *Registry) Register(serverName string, p Provider) error {
 func (r *Registry) ListTools() []any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]any, len(r.toolDefs))
-	copy(out, r.toolDefs)
-	return out
+	return cloneToolDefs(r.toolDefs)
 }
 
 // ToolNames returns all registered tool names across all providers.

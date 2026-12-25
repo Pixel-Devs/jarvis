@@ -21,3 +21,9 @@ Este arquivo define as invariantes do projeto. Qualquer agente de IA operando ne
 ## 4. Skills e Memória
 - Leia `.agents/skills/*/SKILL.md` sob demanda conforme a tarefa.
 - Registre decisões arquiteturais relevantes e armadilhas encontradas no `ai-memory` (escopo definido em `.ai-memory.toml`).
+
+## 5. Validação Multi-Agente e Testes Ponta a Ponta (Obrigatório)
+- Toda nova entrega ou PR do roadmap (`V1.4`, `V1.5`, `V1.6`, `V1.7`, `V2+`) DEVE passar por revisão com **até 5 agentes especializados** (contratos/segurança, concorrência, serviços alterados, regressão entre serviços e caça a bugs/lacunas de teste) antes de `git push`, abertura de PR ou merge.
+- Todos os achados `Critical`, `High` e `Medium` devem ser corrigidos com testes automatizados correspondentes e revalidados.
+- Toda entrega DEVE incluir **teste funcional real ponta a ponta (E2E)** exercitando os fluxos construídos (ex.: subir serviços necessários, interagir com `edge-rust --tui`/CLI em um novo terminal `tmux`/PTY, validar endpoints HTTP/SSE/gRPC/NATS, logs estruturados FinOps ou navegador Web quando houver interface web), limpando todos os processos/containers temporários ao final.
+- Siga o procedimento completo em `.agents/skills/pr-validation/SKILL.md`.

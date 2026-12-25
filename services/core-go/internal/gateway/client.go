@@ -57,11 +57,30 @@ type ChatResponse struct {
 	Usage   Usage    `json:"usage,omitempty"`
 }
 
+// PromptTokensDetails reports token breakdowns (e.g. prompt caching) returned by OpenAI/LiteLLM gateways.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
+}
+
 // Usage reports token consumption returned by OpenAI-compatible gateways.
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens         int                  `json:"prompt_tokens"`
+	CompletionTokens     int                  `json:"completion_tokens"`
+	TotalTokens          int                  `json:"total_tokens"`
+	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	CacheReadInputTokens int                  `json:"cache_read_input_tokens,omitempty"`
+}
+
+// CachedTokens returns cached prompt tokens from either prompt_tokens_details.cached_tokens
+// or LiteLLM's alternative cache_read_input_tokens field.
+func (u Usage) CachedTokens() int {
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		return u.CacheReadInputTokens
+	}
+	return 0
 }
 
 // Choice represents one completion candidate.
@@ -231,12 +250,20 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 		sawChunk     bool
 	)
 
+	partialResp := func() ChatResponse {
+		return ChatResponse{
+			ID:    respID,
+			Model: respModel,
+			Usage: usage,
+		}
+	}
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
-			return ChatResponse{}, err
+			return partialResp(), err
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
@@ -249,10 +276,13 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 		if data == "[DONE]" {
 			break
 		}
+		if data == "null" {
+			continue
+		}
 
 		var chunk chatStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return ChatResponse{}, fmt.Errorf("decode sse chunk: %w", err)
+			return partialResp(), fmt.Errorf("decode sse chunk: %w", err)
 		}
 		sawChunk = true
 
@@ -263,7 +293,26 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 			respModel = chunk.Model
 		}
 		if chunk.Usage != nil {
-			usage = *chunk.Usage
+			if chunk.Usage.PromptTokens > 0 {
+				usage.PromptTokens = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				usage.CompletionTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.TotalTokens > 0 {
+				usage.TotalTokens = chunk.Usage.TotalTokens
+			}
+			if sum := usage.PromptTokens + usage.CompletionTokens; sum > usage.TotalTokens {
+				usage.TotalTokens = sum
+			}
+			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				cp := *chunk.Usage.PromptTokensDetails
+				usage.PromptTokensDetails = &cp
+				usage.CacheReadInputTokens = 0
+			} else if chunk.Usage.CacheReadInputTokens > 0 {
+				usage.CacheReadInputTokens = chunk.Usage.CacheReadInputTokens
+				usage.PromptTokensDetails = nil
+			}
 		}
 
 		for _, ch := range chunk.Choices {
@@ -277,7 +326,7 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 				contentBuf.WriteString(ch.Delta.Content)
 				if onDelta != nil {
 					if err := onDelta(ch.Delta.Content); err != nil {
-						return ChatResponse{}, err
+						return partialResp(), err
 					}
 				}
 			}
@@ -304,10 +353,10 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 	}
 
 	if err := ctx.Err(); err != nil {
-		return ChatResponse{}, err
+		return partialResp(), err
 	}
 	if err := scanner.Err(); err != nil {
-		return ChatResponse{}, fmt.Errorf("read ai gateway sse stream: %w", err)
+		return partialResp(), fmt.Errorf("read ai gateway sse stream: %w", err)
 	}
 	if !sawChunk {
 		return ChatResponse{}, fmt.Errorf("ai gateway returned empty sse stream")

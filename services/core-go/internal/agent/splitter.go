@@ -41,6 +41,12 @@ func (s *SentenceSplitter) Flush() string {
 	return rem
 }
 
+// HasVisibleContent reports whether non-whitespace text outside <think> blocks
+// is currently buffered in the splitter.
+func (s *SentenceSplitter) HasVisibleContent() bool {
+	return strings.TrimSpace(s.visible.String()) != ""
+}
+
 func (s *SentenceSplitter) consumeRaw(flushAll bool) {
 	buf := s.rawPending.String()
 	s.rawPending.Reset()
