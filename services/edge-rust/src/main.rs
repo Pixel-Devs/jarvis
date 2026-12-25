@@ -2,7 +2,10 @@ mod audio;
 mod audio_queue;
 mod events;
 mod grpc_client;
+mod handsfree;
 mod tui;
+mod vad;
+mod wake;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -14,15 +17,19 @@ use std::time::{Duration, Instant};
 use async_nats::Subscriber;
 use futures::StreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use audio::{play_pcm_i16, RecordingSession, TARGET_SAMPLE_RATE};
+use audio::{play_pcm_i16, play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE};
 use audio_queue::AudioPlayerHandle;
 use events::{
-    parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, Envelope,
-    SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_EDGE,
+    parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, CancelReason, Envelope,
+    WakeEngineKind, SUBJECT_AGENT_CANCEL, SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY,
+    SUBJECT_AUDIO_WAKE, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_EDGE,
 };
+use handsfree::{HandsFreeAction, HandsFreeConfig, HandsFreeProcessor};
+use vad::create_vad_engine;
+use wake::create_wake_engine;
 
 #[derive(Debug, Clone)]
 pub struct AudioPlayEvent {
@@ -34,6 +41,7 @@ enum CliMode {
     Help,
     Once(String),
     PushToTalk,
+    HandsFree,
     Interactive,
     Tui,
 }
@@ -48,6 +56,7 @@ fn parse_args() -> Result<CliMode, String> {
         "-h" | "--help" => Ok(CliMode::Help),
         "--tui" => Ok(CliMode::Tui),
         "--ptt" => Ok(CliMode::PushToTalk),
+        "--handsfree" => Ok(CliMode::HandsFree),
         "--once" | "-p" => {
             let rest: Vec<String> = args.collect();
             let prompt = rest.join(" ").trim().to_string();
@@ -66,6 +75,7 @@ fn print_usage() {
          USAGE:\n  \
            jarvis-edge                Start interactive REPL (/ptt for voice, /stop to mute, /quit to exit)\n  \
            jarvis-edge --tui          Start interactive ratatui TUI with live service status\n  \
+           jarvis-edge --handsfree    Start continuous hands-free voice loop (VAD/Wake/Barge-in)\n  \
            jarvis-edge --ptt          Record one push-to-talk voice command and exit\n  \
            jarvis-edge --once <TEXT>  Send one text prompt and exit\n  \
            jarvis-edge -p <TEXT>      Alias for --once\n  \
@@ -74,7 +84,13 @@ fn print_usage() {
            NATS_URL                   NATS server URL (default: nats://127.0.0.1:4222)\n  \
            ML_GRPC_URL                ml-python gRPC URL (default: http://127.0.0.1:50051)\n  \
            AUDIO_PLAYBACK             Play TTS audio over speakers (default: true)\n  \
-           RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)"
+           RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)\n  \
+           SILERO_VAD_MODEL_PATH      Optional path to silero_vad.onnx\n  \
+           WAKE_MODEL_PATH            Optional path to wake word .onnx model\n  \
+           ORT_DYLIB_PATH             Optional path to libonnxruntime.so\n  \
+           VAD_SILENCE_MS             Silence endpointing duration in ms (default: 900)\n  \
+           BARGE_IN_ENABLED           Enable barge-in interruption (default: true)\n  \
+           BARGE_IN_RMS_THRESHOLD     RMS threshold for barge-in echo rejection (default: 0.045)"
     );
 }
 
@@ -82,6 +98,207 @@ fn cancel_active_audio(active: &mut Option<Arc<AtomicBool>>) {
     if let Some(flag) = active.take() {
         flag.store(true, Ordering::Relaxed);
     }
+}
+
+pub async fn publish_audio_wake(
+    client: &async_nats::Client,
+    trace_id: &str,
+    keyword: &str,
+    confidence: f32,
+    engine: WakeEngineKind,
+) -> Result<(), String> {
+    let env = Envelope::new_audio_wake(trace_id, keyword, confidence, engine);
+    let payload =
+        serde_json::to_vec(&env).map_err(|e| format!("failed to serialize audio.wake: {e}"))?;
+    client
+        .publish(SUBJECT_AUDIO_WAKE, payload.into())
+        .await
+        .map_err(|e| format!("failed to publish {SUBJECT_AUDIO_WAKE}: {e}"))?;
+    client
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush {SUBJECT_AUDIO_WAKE}: {e}"))?;
+    Ok(())
+}
+
+pub async fn publish_agent_cancel(
+    client: &async_nats::Client,
+    target_trace_id: &str,
+    reason: CancelReason,
+) -> Result<(), String> {
+    let env = Envelope::new_agent_cancel(target_trace_id, reason);
+    let payload =
+        serde_json::to_vec(&env).map_err(|e| format!("failed to serialize agent.cancel: {e}"))?;
+    client
+        .publish(SUBJECT_AGENT_CANCEL, payload.into())
+        .await
+        .map_err(|e| format!("failed to publish {SUBJECT_AGENT_CANCEL}: {e}"))?;
+    client
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush {SUBJECT_AGENT_CANCEL}: {e}"))?;
+    Ok(())
+}
+
+async fn run_handsfree_loop(
+    client: async_nats::Client,
+    grpc_url: String,
+    playback_enabled: bool,
+    mut resp_sub: Subscriber,
+    mut audio_rx: broadcast::Receiver<AudioPlayEvent>,
+    audio_player: AudioPlayerHandle,
+) -> Result<(), String> {
+    let (vad_engine, vad_warn) = create_vad_engine();
+    let (wake_engine, wake_warn) = create_wake_engine();
+    if let Some(w) = vad_warn {
+        eprintln!("[handsfree] {w}");
+    }
+    if let Some(w) = wake_warn {
+        eprintln!("[handsfree] {w}");
+    }
+
+    let mut processor = HandsFreeProcessor::new(
+        vad_engine,
+        wake_engine,
+        HandsFreeConfig::from_env_with_playback(playback_enabled),
+    );
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(128);
+    let _input_stream = ContinuousInputStream::start(frame_tx)?;
+    let (stt_tx, mut stt_rx) = mpsc::unbounded_channel::<(String, Result<String, String>)>();
+    let mut active_trace_id: Option<String> = None;
+
+    println!(
+        "Jarvis Hands-Free active (vad={}, playback={playback_enabled}). Speak to begin; press Ctrl+C to exit.",
+        processor.vad_engine_name()
+    );
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if let Some(tid) = active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
+                    let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                }
+                audio_player.stop();
+                println!("\nbye.");
+                break;
+            }
+            maybe_frame = frame_rx.recv() => {
+                let Some(frame) = maybe_frame else {
+                    return Err("audio input stream closed".to_string());
+                };
+                let is_speaking = audio_player.is_speaking();
+                for action in processor.process_frame(&frame, is_speaking) {
+                    match action {
+                        HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
+                            if let Some(prev) = active_trace_id.take() {
+                                let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
+                            }
+                            // Stop any active playback before opening the local wake beep stream.
+                            audio_player.stop();
+                            play_wake_beep_async(playback_enabled);
+                            active_trace_id = Some(trace_id.clone());
+                            if let Err(err) = publish_audio_wake(&client, &trace_id, &keyword, confidence, engine).await {
+                                eprintln!("[handsfree] warning: {err}");
+                            }
+                            println!("[wake | trace={trace_id}] listening...");
+                        }
+                        HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
+                            // Capture target before audio_player.stop() clears active_trace_id().
+                            let target = active_trace_id
+                                .take()
+                                .or_else(|| audio_player.active_trace_id());
+                            audio_player.stop();
+                            if let Some(target) = target {
+                                if let Err(err) = publish_agent_cancel(&client, &target, reason).await {
+                                    eprintln!("[handsfree] warning: {err}");
+                                }
+                                println!("[barge-in | cancelled={target} | next={new_trace_id}]");
+                            }
+                            active_trace_id = Some(new_trace_id);
+                        }
+                        HandsFreeAction::UtteranceReady { trace_id, pcm_bytes } => {
+                            println!("[stt | trace={trace_id}] transcribing {} bytes...", pcm_bytes.len());
+                            // Activate trace before gRPC TranscribeStream because ml-python publishes
+                            // jarvis.input.text before returning TranscriptResponse.
+                            audio_player.activate_trace(trace_id.clone());
+                            let grpc = grpc_url.clone();
+                            let tx = stt_tx.clone();
+                            tokio::spawn(async move {
+                                let res = grpc_client::transcribe_pcm(
+                                    &grpc,
+                                    &trace_id,
+                                    pcm_bytes,
+                                    TARGET_SAMPLE_RATE as i32,
+                                )
+                                .await
+                                .and_then(|tr| {
+                                    let text = tr.text.trim().to_string();
+                                    if text.is_empty() {
+                                        Err("STT returned empty transcript".to_string())
+                                    } else {
+                                        Ok(text)
+                                    }
+                                });
+                                let _ = tx.send((trace_id, res));
+                            });
+                        }
+                        HandsFreeAction::UtteranceDiscarded { trace_id } => {
+                            if active_trace_id.as_deref() == Some(trace_id.as_str()) {
+                                active_trace_id = None;
+                            }
+                            audio_player.stop_if_trace(&trace_id);
+                        }
+                    }
+                }
+            }
+            maybe_stt = stt_rx.recv() => {
+                if let Some((trace_id, res)) = maybe_stt {
+                    if active_trace_id.as_deref() != Some(trace_id.as_str()) {
+                        continue;
+                    }
+                    match res {
+                        Ok(text) => {
+                            println!("you [{trace_id}]> {text}");
+                        }
+                        Err(err) => {
+                            eprintln!("[stt | trace={trace_id}] {err}");
+                            active_trace_id = None;
+                            audio_player.stop_if_trace(&trace_id);
+                        }
+                    }
+                }
+            }
+            maybe_resp = resp_sub.next() => {
+                let Some(msg) = maybe_resp else {
+                    return Err("NATS response subscription closed".to_string());
+                };
+                if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
+                    if active_trace_id.as_deref() == Some(env.trace_id.as_str()) {
+                        if reply.is_final {
+                            let expected_audio_count =
+                                if reply.text.trim().is_empty() || reply.error.is_some() {
+                                    reply.seq
+                                } else {
+                                    reply.seq + 1
+                                };
+                            audio_player
+                                .mark_final_seq(env.trace_id.clone(), expected_audio_count);
+                        }
+                        if !reply.text.trim().is_empty() || reply.error.is_some() {
+                            print_reply(&env.trace_id, &reply);
+                        }
+                    }
+                }
+            }
+            audio_res = audio_rx.recv() => {
+                if let Ok(evt) = audio_res {
+                    audio_player.enqueue(evt.trace_id, evt.meta);
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn wait_for_agent_reply(
@@ -276,13 +493,12 @@ async fn play_tts_blocking(
     }
 }
 
-async fn send_text_and_wait(
+async fn send_text_and_wait_with_env(
     client: &async_nats::Client,
     resp_sub: &mut Subscriber,
-    prompt: &str,
+    env: Envelope,
     timeout: Duration,
 ) -> Result<(String, AgentReply), String> {
-    let env = Envelope::new_input_text(prompt);
     let trace_id = env.trace_id.clone();
     let payload =
         serde_json::to_vec(&env).map_err(|err| format!("failed to serialize request: {err}"))?;
@@ -301,10 +517,20 @@ async fn send_text_and_wait(
     Ok((trace_id, reply))
 }
 
-async fn run_push_to_talk(
+async fn send_text_and_wait(
+    client: &async_nats::Client,
+    resp_sub: &mut Subscriber,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(String, AgentReply), String> {
+    send_text_and_wait_with_env(client, resp_sub, Envelope::new_input_text(prompt), timeout).await
+}
+
+async fn run_push_to_talk_with_trace(
     lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
     resp_sub: &mut Subscriber,
     grpc_url: &str,
+    trace_id: String,
     timeout: Duration,
 ) -> Result<(String, AgentReply), String> {
     let session = RecordingSession::start()?;
@@ -317,7 +543,6 @@ async fn run_push_to_talk(
         return Err("no audio captured".to_string());
     }
 
-    let trace_id = Uuid::now_v7().to_string();
     let transcript = grpc_client::transcribe_pcm(
         grpc_url,
         &trace_id,
@@ -335,6 +560,22 @@ async fn run_push_to_talk(
 
     let reply = wait_for_agent_reply(resp_sub, &trace_id, timeout).await?;
     Ok((trace_id, reply))
+}
+
+async fn run_push_to_talk(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    resp_sub: &mut Subscriber,
+    grpc_url: &str,
+    timeout: Duration,
+) -> Result<(String, AgentReply), String> {
+    run_push_to_talk_with_trace(
+        lines,
+        resp_sub,
+        grpc_url,
+        Uuid::now_v7().to_string(),
+        timeout,
+    )
+    .await
 }
 
 fn print_reply(trace_id: &str, reply: &AgentReply) {
@@ -400,6 +641,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    let quiet_stderr = matches!(mode, CliMode::Tui);
     let (audio_tx, _) = broadcast::channel::<AudioPlayEvent>(64);
     let audio_tx_clone = audio_tx.clone();
     tokio::spawn(async move {
@@ -412,7 +654,9 @@ async fn main() -> ExitCode {
                     });
                 }
                 Err(err) => {
-                    eprintln!("warning: ignored invalid audio.play event: {err}");
+                    if !quiet_stderr {
+                        eprintln!("warning: ignored invalid audio.play event: {err}");
+                    }
                 }
             }
         }
@@ -420,6 +664,7 @@ async fn main() -> ExitCode {
 
     let mode_label = match &mode {
         CliMode::Tui => "tui",
+        CliMode::HandsFree => "handsfree",
         CliMode::PushToTalk => "ptt",
         CliMode::Once(_) => "once",
         CliMode::Interactive => "repl",
@@ -457,6 +702,26 @@ async fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("tui error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliMode::HandsFree => {
+            let audio_rx = audio_tx.subscribe();
+            let audio_player = AudioPlayerHandle::spawn(grpc_url.clone(), playback_enabled);
+            match run_handsfree_loop(
+                client.clone(),
+                grpc_url,
+                playback_enabled,
+                resp_sub,
+                audio_rx,
+                audio_player,
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("handsfree error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -504,6 +769,7 @@ async fn main() -> ExitCode {
             );
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut active_audio: Option<Arc<AtomicBool>> = None;
+            let mut last_trace_id: Option<String> = None;
 
             loop {
                 print!("you> ");
@@ -512,6 +778,9 @@ async fn main() -> ExitCode {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         cancel_active_audio(&mut active_audio);
+                        if let Some(tid) = last_trace_id.take() {
+                            let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                        }
                         println!("\nbye.");
                         break;
                     }
@@ -524,28 +793,40 @@ async fn main() -> ExitCode {
                                 }
                                 if matches!(trimmed, "/quit" | "/exit") {
                                     cancel_active_audio(&mut active_audio);
+                                    if let Some(tid) = last_trace_id.take() {
+                                        let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                    }
                                     println!("bye.");
                                     break;
                                 }
                                 if matches!(trimmed, "/stop" | "/s") {
                                     cancel_active_audio(&mut active_audio);
+                                    if let Some(tid) = last_trace_id.take() {
+                                        let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                    }
                                     println!("[audio stopped]");
                                     continue;
                                 }
                                 if matches!(trimmed, "/ptt" | "/v") {
                                     cancel_active_audio(&mut active_audio);
+                                    if let Some(tid) = last_trace_id.take() {
+                                        let _ = publish_agent_cancel(&client, &tid, CancelReason::NewInput).await;
+                                    }
+                                    let ptt_trace_id = Uuid::now_v7().to_string();
                                     let audio_rx = audio_tx.subscribe();
                                     tokio::select! {
                                         _ = tokio::signal::ctrl_c() => {
                                             cancel_active_audio(&mut active_audio);
+                                            let _ = publish_agent_cancel(&client, &ptt_trace_id, CancelReason::UserStop).await;
                                             println!("\nbye.");
                                             break;
                                         }
-                                        res = run_push_to_talk(&mut lines, &mut resp_sub, &grpc_url, timeout) => {
+                                        res = run_push_to_talk_with_trace(&mut lines, &mut resp_sub, &grpc_url, ptt_trace_id.clone(), timeout) => {
                                             match res {
                                                 Ok((trace_id, reply)) => {
                                                     print_reply(&trace_id, &reply);
                                                     if reply.error.is_none() {
+                                                        last_trace_id = Some(trace_id.clone());
                                                         spawn_tts_playback(
                                                             audio_rx,
                                                             grpc_url.clone(),
@@ -566,18 +847,26 @@ async fn main() -> ExitCode {
                                     continue;
                                 }
 
+                                cancel_active_audio(&mut active_audio);
+                                if let Some(tid) = last_trace_id.take() {
+                                    let _ = publish_agent_cancel(&client, &tid, CancelReason::NewInput).await;
+                                }
+                                let req_env = Envelope::new_input_text(trimmed);
+                                let req_trace_id = req_env.trace_id.clone();
                                 let audio_rx = audio_tx.subscribe();
                                 tokio::select! {
                                     _ = tokio::signal::ctrl_c() => {
                                         cancel_active_audio(&mut active_audio);
+                                        let _ = publish_agent_cancel(&client, &req_trace_id, CancelReason::UserStop).await;
                                         println!("\nbye.");
                                         break;
                                     }
-                                    res = send_text_and_wait(&client, &mut resp_sub, trimmed, timeout) => {
+                                    res = send_text_and_wait_with_env(&client, &mut resp_sub, req_env, timeout) => {
                                         match res {
                                             Ok((trace_id, reply)) => {
                                                 print_reply(&trace_id, &reply);
                                                 if reply.error.is_none() {
+                                                    last_trace_id = Some(trace_id.clone());
                                                     spawn_tts_playback(
                                                         audio_rx,
                                                         grpc_url.clone(),
@@ -594,6 +883,9 @@ async fn main() -> ExitCode {
                             }
                             Ok(None) => {
                                 cancel_active_audio(&mut active_audio);
+                                if let Some(tid) = last_trace_id.take() {
+                                    let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                }
                                 println!("\nbye.");
                                 break;
                             }

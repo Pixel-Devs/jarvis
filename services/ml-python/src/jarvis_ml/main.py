@@ -4,6 +4,7 @@ import logging
 import signal
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 
 import grpc
@@ -12,6 +13,7 @@ import nats
 from jarvis_ml.audio_store import AudioClip, AudioStore
 from jarvis_ml.config import Config
 from jarvis_ml.events import (
+    SUBJECT_AGENT_CANCEL,
     SUBJECT_AGENT_RESPONSE,
     SUBJECT_AUDIO_PLAY,
     SUBJECT_INPUT_TEXT,
@@ -21,6 +23,7 @@ from jarvis_ml.events import (
     make_input_text_envelope,
     make_sys_state_envelope,
     parse_agent_response,
+    parse_cancel_event,
 )
 from jarvis_ml.grpc_server import AudioPipelineServicer
 from jarvis_ml.proto import audio_pb2_grpc
@@ -37,7 +40,16 @@ class JsonFormatter(logging.Formatter):
             "msg": record.getMessage(),
             "logger": record.name,
         }
-        for key in ("trace_id", "language", "duration_ms", "chars", "audio_id", "sample_rate"):
+        for key in (
+            "trace_id",
+            "target_trace_id",
+            "reason",
+            "language",
+            "duration_ms",
+            "chars",
+            "audio_id",
+            "sample_rate",
+        ):
             val = getattr(record, key, None)
             if val is not None:
                 payload[key] = val
@@ -65,16 +77,61 @@ class TTSDispatcher:
         publish_audio: Callable[[bytes], Awaitable[None]],
         logger: logging.Logger,
         idle_timeout_sec: float = 60.0,
+        max_cancelled: int = 64,
+        cancelled_ttl_sec: float = 300.0,
     ) -> None:
         self._tts = tts
         self._audio_store = audio_store
         self._publish_audio = publish_audio
         self._logger = logger
         self._idle_timeout_sec = idle_timeout_sec
-        self._queues: dict[str, asyncio.Queue[AgentResponseChunk]] = {}
+        self._max_cancelled = max(1, max_cancelled)
+        self._cancelled_ttl_sec = cancelled_ttl_sec
+        self._queues: dict[str, asyncio.Queue[AgentResponseChunk | None]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
+        self._cancelled_traces: OrderedDict[str, float] = OrderedDict()
+
+    def is_cancelled(self, trace_id: str) -> bool:
+        ts = self._cancelled_traces.get(trace_id)
+        if ts is None:
+            return False
+        if (time.monotonic() - ts) > self._cancelled_ttl_sec:
+            self._cancelled_traces.pop(trace_id, None)
+            return False
+        self._cancelled_traces.move_to_end(trace_id)
+        return True
+
+    def cancel_trace(self, trace_id: str) -> bool:
+        trace_id = trace_id.strip()
+        if not trace_id:
+            return False
+        self._cancelled_traces[trace_id] = time.monotonic()
+        self._cancelled_traces.move_to_end(trace_id)
+        while len(self._cancelled_traces) > self._max_cancelled:
+            self._cancelled_traces.popitem(last=False)
+
+        evicted = self._audio_store.delete_by_trace(trace_id)
+
+        drained = False
+        queue = self._queues.get(trace_id)
+        if queue is not None:
+            while not queue.empty():
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                    drained = True
+                except asyncio.QueueEmpty:
+                    break
+            # Wake up a worker blocked on queue.get() so it exits immediately
+            # instead of waiting for idle_timeout_sec (60s).
+            queue.put_nowait(None)
+
+        worker = self._workers.get(trace_id)
+        return drained or evicted > 0 or (worker is not None and not worker.done())
 
     async def enqueue(self, chunk: AgentResponseChunk) -> None:
+        if self.is_cancelled(chunk.trace_id):
+            return
         queue = self._queues.get(chunk.trace_id)
         if queue is None:
             queue = asyncio.Queue()
@@ -85,28 +142,34 @@ class TTSDispatcher:
         await queue.put(chunk)
 
     async def _run_trace_worker(
-        self, trace_id: str, queue: asyncio.Queue[AgentResponseChunk]
+        self, trace_id: str, queue: asyncio.Queue[AgentResponseChunk | None]
     ) -> None:
         try:
             while True:
+                if self.is_cancelled(trace_id):
+                    break
                 try:
                     chunk = await asyncio.wait_for(queue.get(), timeout=self._idle_timeout_sec)
                 except TimeoutError:
                     break
 
                 try:
-                    if chunk.text:
+                    if chunk is None:
+                        break
+                    if not self.is_cancelled(trace_id) and chunk.text:
                         await self._process_chunk(chunk)
                 finally:
                     queue.task_done()
 
-                if chunk.is_final:
+                if chunk.is_final or self.is_cancelled(trace_id):
                     break
         finally:
             self._queues.pop(trace_id, None)
             self._workers.pop(trace_id, None)
 
     async def _process_chunk(self, chunk: AgentResponseChunk) -> None:
+        if self.is_cancelled(chunk.trace_id):
+            return
         try:
             pcm_bytes, sample_rate, channels, duration_ms = await asyncio.to_thread(
                 self._tts.synthesize, chunk.text
@@ -115,6 +178,9 @@ class TTSDispatcher:
             self._logger.exception(
                 "tts synthesis failed", extra={"trace_id": chunk.trace_id}
             )
+            return
+
+        if self.is_cancelled(chunk.trace_id):
             return
 
         audio_id = f"{chunk.trace_id}:{chunk.seq}"
@@ -192,10 +258,32 @@ async def run() -> None:
             return
         await dispatcher.enqueue(chunk)
 
+    async def on_agent_cancel(msg) -> None:
+        evt = parse_cancel_event(msg.data)
+        if evt is None:
+            logger.warning("ignored invalid agent.cancel envelope")
+            return
+        dispatcher.cancel_trace(evt.target_trace_id)
+        logger.info(
+            "cancelled tts trace",
+            extra={
+                "trace_id": evt.trace_id,
+                "target_trace_id": evt.target_trace_id,
+                "reason": evt.reason,
+            },
+        )
+
     sub = await nc.subscribe(SUBJECT_AGENT_RESPONSE, cb=on_agent_response)
+    cancel_sub = await nc.subscribe(SUBJECT_AGENT_CANCEL, cb=on_agent_cancel)
 
     server = grpc.aio.server()
-    servicer = AudioPipelineServicer(stt, audio_store, publish_text, logger)
+    servicer = AudioPipelineServicer(
+        stt,
+        audio_store,
+        publish_text,
+        logger,
+        is_cancelled=dispatcher.is_cancelled,
+    )
     audio_pb2_grpc.add_AudioPipelineServicer_to_server(servicer, server)
     server.add_insecure_port(cfg.grpc_bind)
     await server.start()
@@ -234,6 +322,7 @@ async def run() -> None:
     await stop_event.wait()
     logger.info("shutting down ml-python worker")
     await sub.unsubscribe()
+    await cancel_sub.unsubscribe()
     hb_task.cancel()
     await asyncio.gather(hb_task, return_exceptions=True)
     await dispatcher.close()

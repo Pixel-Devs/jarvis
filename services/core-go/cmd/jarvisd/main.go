@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -124,8 +125,38 @@ func main() {
 	orch := agent.NewOrchestrator(gwClient, toolExec, guard, cfg.Model, logger).
 		WithConfirmer(confirmer)
 
-	var wg sync.WaitGroup
+	var (
+		wg           sync.WaitGroup
+		shutdownMu   sync.Mutex
+		shuttingDown bool
+	)
 	sem := make(chan struct{}, maxConcurrentRequests)
+	tracker := agent.NewTraceTracker()
+
+	cancelSub, err := nc.Subscribe(events.SubjectAgentCancel, func(msg *nats.Msg) {
+		env, decErr := events.DecodeAndValidate(msg.Data)
+		if decErr != nil {
+			logger.Warn("rejected invalid nats envelope", "subject", msg.Subject, "error", decErr)
+			return
+		}
+		cancelReq, extErr := events.ExtractCancel(env)
+		if extErr != nil {
+			logger.Warn("rejected invalid agent.cancel payload", "trace_id", env.TraceID, "error", extErr)
+			return
+		}
+		cancelled := tracker.Cancel(cancelReq.TargetTraceID)
+		logger.Info("processed agent cancel",
+			"trace_id", env.TraceID,
+			"target_trace_id", cancelReq.TargetTraceID,
+			"reason", cancelReq.Reason,
+			"cancelled", cancelled,
+		)
+	})
+	if err != nil {
+		logger.Error("failed to subscribe to nats subject", "subject", events.SubjectAgentCancel, "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = cancelSub.Unsubscribe() }()
 
 	sub, err := nc.Subscribe(events.SubjectInputText, func(msg *nats.Msg) {
 		env, decErr := events.DecodeAndValidate(msg.Data)
@@ -146,14 +177,40 @@ func main() {
 			"priority", env.Priority,
 		)
 
+		shutdownMu.Lock()
+		if shuttingDown {
+			shutdownMu.Unlock()
+			return
+		}
 		wg.Add(1)
+		shutdownMu.Unlock()
+
+		// Register cancellation synchronously before entering the worker goroutine/semaphore
+		// so early or queued jarvis.agent.cancel events are never lost.
+		baseCtx, baseCancel := context.WithCancel(rootCtx)
+		unregister := tracker.Register(env.TraceID, baseCancel)
+
 		go func(e events.Envelope, text string) {
-			defer wg.Done()
+			defer func() {
+				unregister()
+				baseCancel()
+				wg.Done()
+			}()
+
+			if baseCtx.Err() != nil {
+				if errors.Is(baseCtx.Err(), context.Canceled) {
+					logger.Info("agent request cancelled before dispatch", "trace_id", e.TraceID)
+				}
+				return
+			}
 
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-rootCtx.Done():
+			case <-baseCtx.Done():
+				if errors.Is(baseCtx.Err(), context.Canceled) {
+					logger.Info("agent request cancelled while queued", "trace_id", e.TraceID)
+				}
 				return
 			}
 
@@ -161,10 +218,13 @@ func main() {
 			if reqTimeout > 10*time.Minute {
 				reqTimeout = 10 * time.Minute
 			}
-			reqCtx, cancel := context.WithTimeout(rootCtx, reqTimeout)
-			defer cancel()
+			reqCtx, timeoutCancel := context.WithTimeout(baseCtx, reqTimeout)
+			defer timeoutCancel()
 
 			res, handleErr := orch.HandleTextStream(reqCtx, e.TraceID, text, func(seq int, sentence, chunkModel string, iterations int) {
+				if reqCtx.Err() != nil {
+					return
+				}
 				if chunkModel == "" {
 					chunkModel = cfg.Model
 				}
@@ -187,6 +247,16 @@ func main() {
 				PromptTokens:     res.Usage.PromptTokens,
 				CompletionTokens: res.Usage.CompletionTokens,
 				TotalTokens:      res.Usage.TotalTokens,
+			}
+
+			if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(handleErr, context.Canceled) {
+				logger.Info("agent request cancelled cleanly",
+					"trace_id", e.TraceID,
+					"model", model,
+					"iterations", res.Iterations,
+					"chunks", res.NextSeq,
+				)
+				return
 			}
 
 			var outEnv events.Envelope
@@ -260,6 +330,10 @@ func main() {
 
 	<-rootCtx.Done()
 	logger.Info("shutting down core-go daemon")
+
+	shutdownMu.Lock()
+	shuttingDown = true
+	shutdownMu.Unlock()
 
 	if drainErr := nc.Drain(); drainErr != nil {
 		logger.Warn("nats drain error", "error", drainErr)

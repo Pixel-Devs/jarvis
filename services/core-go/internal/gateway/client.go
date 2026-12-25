@@ -210,6 +210,9 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 		if len(chatResp.Choices) == 0 {
 			return ChatResponse{}, fmt.Errorf("ai gateway returned empty choices")
 		}
+		if err := ctx.Err(); err != nil {
+			return ChatResponse{}, err
+		}
 		if onDelta != nil && len(chatResp.Choices[0].Message.ToolCalls) == 0 && chatResp.Choices[0].Message.Content != "" {
 			if err := onDelta(chatResp.Choices[0].Message.Content); err != nil {
 				return ChatResponse{}, err
@@ -232,6 +235,9 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
 
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return ChatResponse{}, err
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
 			continue
@@ -297,6 +303,9 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return ChatResponse{}, err
+	}
 	if err := scanner.Err(); err != nil {
 		return ChatResponse{}, fmt.Errorf("read ai gateway sse stream: %w", err)
 	}

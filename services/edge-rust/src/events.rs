@@ -7,6 +7,8 @@ pub const SUBJECT_INPUT_TEXT: &str = "jarvis.input.text";
 pub const SUBJECT_AGENT_RESPONSE: &str = "jarvis.agent.response";
 pub const SUBJECT_AGENT_CONFIRM: &str = "jarvis.agent.confirm";
 pub const SUBJECT_AGENT_CONFIRM_REPLY: &str = "jarvis.agent.confirm.reply";
+pub const SUBJECT_AGENT_CANCEL: &str = "jarvis.agent.cancel";
+pub const SUBJECT_AUDIO_WAKE: &str = "jarvis.audio.wake";
 pub const SUBJECT_AUDIO_PLAY: &str = "jarvis.audio.play";
 pub const SUBJECT_SYS_STATE_EDGE: &str = "jarvis.sys.state.edge-rust";
 pub const SUBJECT_SYS_STATE_ALL: &str = "jarvis.sys.state.>";
@@ -91,6 +93,189 @@ impl Envelope {
             payload,
         }
     }
+
+    pub fn new_audio_wake(
+        trace_id: &str,
+        keyword: &str,
+        confidence: f32,
+        engine: WakeEngineKind,
+    ) -> Self {
+        let mut payload = Map::new();
+        payload.insert("keyword".to_string(), Value::String(keyword.to_string()));
+        let safe_conf = if confidence.is_finite() {
+            confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        payload.insert("confidence".to_string(), Value::from(safe_conf as f64));
+        payload.insert(
+            "engine".to_string(),
+            Value::String(engine.as_str().to_string()),
+        );
+        Self {
+            trace_id: trace_id.to_string(),
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            source: "edge-rust/voice".to_string(),
+            priority: Priority::High,
+            payload,
+        }
+    }
+
+    pub fn new_agent_cancel(target_trace_id: &str, reason: CancelReason) -> Self {
+        let mut payload = Map::new();
+        payload.insert(
+            "target_trace_id".to_string(),
+            Value::String(target_trace_id.to_string()),
+        );
+        payload.insert(
+            "reason".to_string(),
+            Value::String(reason.as_str().to_string()),
+        );
+        Self {
+            trace_id: Uuid::now_v7().to_string(),
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            source: "edge-rust/voice".to_string(),
+            priority: Priority::High,
+            payload,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeEngineKind {
+    Ort,
+    Energy,
+    Manual,
+}
+
+impl WakeEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WakeEngineKind::Ort => "ort",
+            WakeEngineKind::Energy => "energy",
+            WakeEngineKind::Manual => "manual",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "ort" => Some(WakeEngineKind::Ort),
+            "energy" => Some(WakeEngineKind::Energy),
+            "manual" => Some(WakeEngineKind::Manual),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    BargeIn,
+    UserStop,
+    NewInput,
+}
+
+impl CancelReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CancelReason::BargeIn => "barge_in",
+            CancelReason::UserStop => "user_stop",
+            CancelReason::NewInput => "new_input",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "barge_in" => Some(CancelReason::BargeIn),
+            "user_stop" => Some(CancelReason::UserStop),
+            "new_input" => Some(CancelReason::NewInput),
+            _ => None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioWakeEvent {
+    pub trace_id: String,
+    pub keyword: String,
+    pub confidence: f32,
+    pub engine: WakeEngineKind,
+}
+
+#[allow(dead_code)]
+pub fn parse_audio_wake(bytes: &[u8]) -> Result<AudioWakeEvent, String> {
+    let env: Envelope = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid audio.wake JSON: {err}"))?;
+
+    let keyword = env
+        .payload
+        .get("keyword")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "audio.wake missing payload.keyword".to_string())?
+        .to_string();
+
+    let confidence_raw = env
+        .payload
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "audio.wake missing payload.confidence".to_string())?;
+    if !(0.0..=1.0).contains(&confidence_raw) {
+        return Err("audio.wake payload.confidence must be between 0 and 1".to_string());
+    }
+
+    let engine_str = env
+        .payload
+        .get("engine")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "audio.wake missing payload.engine".to_string())?;
+    let engine = WakeEngineKind::parse(engine_str)
+        .ok_or_else(|| format!("audio.wake invalid payload.engine: {engine_str}"))?;
+
+    Ok(AudioWakeEvent {
+        trace_id: env.trace_id,
+        keyword,
+        confidence: confidence_raw as f32,
+        engine,
+    })
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCancelEvent {
+    pub trace_id: String,
+    pub target_trace_id: String,
+    pub reason: CancelReason,
+}
+
+#[allow(dead_code)]
+pub fn parse_agent_cancel(bytes: &[u8]) -> Result<AgentCancelEvent, String> {
+    let env: Envelope = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid agent.cancel JSON: {err}"))?;
+
+    let target_trace_id = env
+        .payload
+        .get("target_trace_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agent.cancel missing payload.target_trace_id".to_string())?
+        .to_string();
+
+    let reason_str = env
+        .payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agent.cancel missing payload.reason".to_string())?;
+    let reason = CancelReason::parse(reason_str)
+        .ok_or_else(|| format!("agent.cancel invalid payload.reason: {reason_str}"))?;
+
+    Ok(AgentCancelEvent {
+        trace_id: env.trace_id,
+        target_trace_id,
+        reason,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,5 +696,61 @@ mod tests {
             round_trip.payload.get("decision").and_then(Value::as_str),
             Some("approve")
         );
+    }
+
+    #[test]
+    fn audio_wake_and_agent_cancel_round_trip() {
+        let wake_env = Envelope::new_audio_wake(
+            "019af000-0000-7000-8000-000000000201",
+            "jarvis",
+            0.92,
+            WakeEngineKind::Energy,
+        );
+        let wake_bytes = serde_json::to_vec(&wake_env).expect("serialize wake");
+        let parsed_wake = parse_audio_wake(&wake_bytes).expect("parse wake");
+        assert_eq!(parsed_wake.trace_id, "019af000-0000-7000-8000-000000000201");
+        assert_eq!(parsed_wake.keyword, "jarvis");
+        assert_eq!(parsed_wake.engine, WakeEngineKind::Energy);
+        assert!((parsed_wake.confidence - 0.92).abs() < 1e-5);
+
+        let nan_wake = Envelope::new_audio_wake(
+            "019af000-0000-7000-8000-000000000202",
+            "jarvis",
+            f32::NAN,
+            WakeEngineKind::Ort,
+        );
+        let nan_bytes = serde_json::to_vec(&nan_wake).expect("serialize nan wake");
+        let parsed_nan = parse_audio_wake(&nan_bytes).expect("NaN confidence must normalize to 0.0");
+        assert_eq!(parsed_nan.confidence, 0.0);
+
+        let bad_wake = br#"{
+            "trace_id": "t1",
+            "timestamp": "2026-12-24T19:00:00Z",
+            "source": "edge-rust/voice",
+            "priority": "high",
+            "payload": {"keyword": "jarvis", "confidence": 1.5, "engine": "ort"}
+        }"#;
+        assert!(parse_audio_wake(bad_wake).is_err());
+
+        let cancel_env = Envelope::new_agent_cancel(
+            "019af000-0000-7000-8000-000000000201",
+            CancelReason::BargeIn,
+        );
+        let cancel_bytes = serde_json::to_vec(&cancel_env).expect("serialize cancel");
+        let parsed_cancel = parse_agent_cancel(&cancel_bytes).expect("parse cancel");
+        assert_eq!(
+            parsed_cancel.target_trace_id,
+            "019af000-0000-7000-8000-000000000201"
+        );
+        assert_eq!(parsed_cancel.reason, CancelReason::BargeIn);
+
+        let bad_cancel = br#"{
+            "trace_id": "t2",
+            "timestamp": "2026-12-24T19:00:00Z",
+            "source": "edge-rust/voice",
+            "priority": "high",
+            "payload": {"target_trace_id": "", "reason": "barge_in"}
+        }"#;
+        assert!(parse_agent_cancel(bad_cancel).is_err());
     }
 }

@@ -125,4 +125,51 @@ func TestNATSConfirmer_ApproveDenyAndTimeout(t *testing.T) {
 			t.Fatalf("expected ErrConfirmationTimeout, got dec=%+v err=%v", dec, err)
 		}
 	})
+
+	t.Run("cancelled context fails closed before publish and cleans waiter on cancel", func(t *testing.T) {
+		pubCalls := 0
+		pub := &stubPublisher{
+			onPublish: func(_ string, _ []byte) error {
+				pubCalls++
+				return nil
+			},
+		}
+		c := &NATSConfirmer{
+			pub:     pub,
+			timeout: 2 * time.Second,
+			logger:  slog.Default(),
+			waiters: make(map[string]pendingConfirm),
+		}
+
+		preCtx, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		dec, err := c.RequestApproval(preCtx, ConfirmRequest{
+			TraceID: "trace-precancel",
+			Tool:    "create_note",
+			Access:  ToolWrite,
+		})
+		if !errors.Is(err, context.Canceled) || dec.Approved || pubCalls != 0 {
+			t.Fatalf("expected immediate context.Canceled with 0 publishes, got dec=%+v err=%v pubCalls=%d", dec, err, pubCalls)
+		}
+
+		liveCtx, liveCancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			liveCancel()
+		}()
+		dec, err = c.RequestApproval(liveCtx, ConfirmRequest{
+			TraceID: "trace-livecancel",
+			Tool:    "create_note",
+			Access:  ToolWrite,
+		})
+		if !errors.Is(err, context.Canceled) || dec.Approved {
+			t.Fatalf("expected context.Canceled on live cancel, got dec=%+v err=%v", dec, err)
+		}
+		c.mu.Lock()
+		remaining := len(c.waiters)
+		c.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected waiters map to be empty after cancel, got %d", remaining)
+		}
+	})
 }

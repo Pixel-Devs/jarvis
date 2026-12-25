@@ -208,3 +208,34 @@ func TestConfirmRequestAndReply_RoundTrip(t *testing.T) {
 		t.Fatal("expected ParseConfirmReply to reject invalid decision")
 	}
 }
+
+func TestExtractCancel(t *testing.T) {
+	for _, reason := range []string{"barge_in", "user_stop", "new_input"} {
+		env := NewEnvelope("evt-1", "edge-rust/tui", PriorityHigh, map[string]any{
+			"target_trace_id": "trace-target-1",
+			"reason":          reason,
+		})
+		got, err := ExtractCancel(env)
+		if err != nil {
+			t.Fatalf("expected valid cancel for reason %q, got %v", reason, err)
+		}
+		if got.TargetTraceID != "trace-target-1" || got.Reason != reason {
+			t.Fatalf("unexpected cancel payload: %+v", got)
+		}
+	}
+
+	invalidCases := []map[string]any{
+		{"reason": "barge_in"},
+		{"target_trace_id": "   ", "reason": "barge_in"},
+		{"target_trace_id": 123, "reason": "barge_in"},
+		{"target_trace_id": "t1"},
+		{"target_trace_id": "t1", "reason": true},
+		{"target_trace_id": "t1", "reason": "timeout"},
+	}
+	for _, payload := range invalidCases {
+		env := NewEnvelope("evt-bad", "edge-rust/tui", PriorityHigh, payload)
+		if _, err := ExtractCancel(env); err == nil {
+			t.Fatalf("expected ExtractCancel error for payload %+v", payload)
+		}
+	}
+}

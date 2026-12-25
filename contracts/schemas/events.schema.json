@@ -102,6 +102,27 @@
         "reason": { "type": "string" }
       },
       "additionalProperties": true
+    },
+    "AudioWakePayload": {
+      "type": "object",
+      "description": "Payload de jarvis.audio.wake emitido pelo edge-rust ao detectar wake word ou ativação hands-free (telemetria/observabilidade no barramento NATS).",
+      "required": ["keyword", "confidence", "engine"],
+      "properties": {
+        "keyword": { "type": "string", "minLength": 1 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "engine": { "type": "string", "enum": ["ort", "energy", "manual"] }
+      },
+      "additionalProperties": true
+    },
+    "AgentCancelPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.agent.cancel (edge-rust -> core-go, ml-python) para abortar stream LLM e fila TTS de um trace_id ativo.",
+      "required": ["target_trace_id", "reason"],
+      "properties": {
+        "target_trace_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "enum": ["barge_in", "user_stop", "new_input"] }
+      },
+      "additionalProperties": true
     }
   }
 }

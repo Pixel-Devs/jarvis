@@ -10,7 +10,7 @@
 ## V1 (Uso Diário e Proatividade)
 - [x] **V1.1:** TTS em streaming por frase (`core-go` SSE + `SentenceSplitter`, `ml-python` fila por `seq`, `edge-rust` fila ordenada e `/stop`).
 - [x] **V1.1:** TUI completa em `ratatui` (`edge-rust --tui` / `just tui`) com painel de status ao vivo (`jarvis.sys.state.*`, heartbeats a cada 10s).
-- [ ] Wake Word local (`ort`), *wake acknowledgment* e *barge-in* automático via VAD.
+- [x] **V1.3:** Wake Word local (`ort` + fallback `EnergyVad`/`VadFallbackWake`), *wake acknowledgment* local (bip ~120ms), *endpointing* por silêncio (`--handsfree` / `Ctrl+H`) e *barge-in* automático via `jarvis.agent.cancel`.
 - [x] **V1.2:** Multi-MCP (`integrations-ts` em TypeScript/`pnpm` sobre SSE para notas Markdown sandboxed) com *Approval Gates* (`jarvis.agent.confirm` / `jarvis.agent.confirm.reply` + prompt interativo na TUI).
 - [ ] Conectores externos (`n8n`, WhatsApp, Gmail, Calendar) protegidos pelos *Approval Gates*.
 - [ ] Contexto sob demanda no `edge-rust` (clipboard / janela ativa / OCR pontual).

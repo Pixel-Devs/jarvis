@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,5 +182,35 @@ func TestClient_ChatStream_ToolCalls(t *testing.T) {
 	tc := resp.Choices[0].Message.ToolCalls[0]
 	if tc.ID != "call-1" || tc.Function.Name != "read_doc" || tc.Function.Arguments != `{"path":"ROADMAP.md"}` {
 		t.Fatalf("unexpected reassembled tool call: %+v", tc)
+	}
+}
+
+func TestClient_ChatStream_CancelsStalledStream(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte(`data: {"id":"cmpl-c","model":"jarvis-fast","choices":[{"index":0,"delta":{"content":"Hi"}}]}` + "\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL+"/v1", "sk-test", 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	_, err := client.ChatStream(ctx, "trace-cancel-sse", ChatRequest{
+		Model:    "jarvis-fast",
+		Messages: []Message{{Role: "user", Content: "Stream"}},
+	}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
