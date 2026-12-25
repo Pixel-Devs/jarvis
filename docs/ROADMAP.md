@@ -15,7 +15,8 @@
 - [ ] Conectores externos (`n8n`, WhatsApp, Gmail, Calendar) protegidos pelos *Approval Gates*.
 - [ ] Contexto sob demanda no `edge-rust` (clipboard / janela ativa / OCR pontual).
 - [ ] Focus Mode automático e Digest inteligente (batching de notificações no NATS JetStream).
-- [x] **V1.2:** Parallel Tool Calling (`ToolReadOnly` em paralelo preservando ordem) no `core-go`; Prompt Caching nativo (prefixo estático) permanece para o próximo ciclo.
+- [x] **V1.2:** Parallel Tool Calling (`ToolReadOnly` em paralelo preservando ordem) no `core-go`.
+- [x] **V1.4:** Prompt Caching nativo (prefixo estático determinístico `[system + tools]` no `core-go`, `drop_params: true` no LiteLLM e telemetria de `cached_tokens`, `cache_hit_ratio` e `ttft_ms`).
 
 ## V2 (Escala, Blindagem e Inteligência Avançada)
 - [ ] Cache semântico (`messkan/prompt-cache`) e comandos determinísticos de Nível 0.
