@@ -242,6 +242,9 @@ impl OrtSileroVad {
                         "sr" => sr_tensor
                     ])
                     .map_err(|e| format!("ort run v5: {e}"))?;
+                if outputs.len() == 0 {
+                    return Err("ort run v5 produced no outputs".to_string());
+                }
 
                 let (_, prob_slice) = outputs[0]
                     .try_extract_tensor::<f32>()
@@ -273,6 +276,9 @@ impl OrtSileroVad {
                         "sr" => sr_tensor
                     ])
                     .map_err(|e| format!("ort run v4: {e}"))?;
+                if outputs.len() == 0 {
+                    return Err("ort run v4 produced no outputs".to_string());
+                }
 
                 let (_, prob_slice) = outputs[0]
                     .try_extract_tensor::<f32>()

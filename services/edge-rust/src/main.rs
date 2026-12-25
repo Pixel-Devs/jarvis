@@ -526,10 +526,11 @@ async fn send_text_and_wait(
     send_text_and_wait_with_env(client, resp_sub, Envelope::new_input_text(prompt), timeout).await
 }
 
-async fn run_push_to_talk(
+async fn run_push_to_talk_with_trace(
     lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
     resp_sub: &mut Subscriber,
     grpc_url: &str,
+    trace_id: String,
     timeout: Duration,
 ) -> Result<(String, AgentReply), String> {
     let session = RecordingSession::start()?;
@@ -542,7 +543,6 @@ async fn run_push_to_talk(
         return Err("no audio captured".to_string());
     }
 
-    let trace_id = Uuid::now_v7().to_string();
     let transcript = grpc_client::transcribe_pcm(
         grpc_url,
         &trace_id,
@@ -560,6 +560,22 @@ async fn run_push_to_talk(
 
     let reply = wait_for_agent_reply(resp_sub, &trace_id, timeout).await?;
     Ok((trace_id, reply))
+}
+
+async fn run_push_to_talk(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    resp_sub: &mut Subscriber,
+    grpc_url: &str,
+    timeout: Duration,
+) -> Result<(String, AgentReply), String> {
+    run_push_to_talk_with_trace(
+        lines,
+        resp_sub,
+        grpc_url,
+        Uuid::now_v7().to_string(),
+        timeout,
+    )
+    .await
 }
 
 fn print_reply(trace_id: &str, reply: &AgentReply) {
@@ -796,14 +812,16 @@ async fn main() -> ExitCode {
                                     if let Some(tid) = last_trace_id.take() {
                                         let _ = publish_agent_cancel(&client, &tid, CancelReason::NewInput).await;
                                     }
+                                    let ptt_trace_id = Uuid::now_v7().to_string();
                                     let audio_rx = audio_tx.subscribe();
                                     tokio::select! {
                                         _ = tokio::signal::ctrl_c() => {
                                             cancel_active_audio(&mut active_audio);
+                                            let _ = publish_agent_cancel(&client, &ptt_trace_id, CancelReason::UserStop).await;
                                             println!("\nbye.");
                                             break;
                                         }
-                                        res = run_push_to_talk(&mut lines, &mut resp_sub, &grpc_url, timeout) => {
+                                        res = run_push_to_talk_with_trace(&mut lines, &mut resp_sub, &grpc_url, ptt_trace_id.clone(), timeout) => {
                                             match res {
                                                 Ok((trace_id, reply)) => {
                                                     print_reply(&trace_id, &reply);

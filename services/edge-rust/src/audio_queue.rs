@@ -114,7 +114,7 @@ impl AudioPlayerHandle {
     fn abort_current_playback(&self) {
         if let Ok(mut guard) = self.current_cancel.lock() {
             if let Some(flag) = guard.take() {
-                flag.store(true, Ordering::Relaxed);
+                flag.store(true, Ordering::Release);
             }
         }
         self.abort_notify.notify_waiters();
@@ -306,7 +306,7 @@ async fn run_audio_worker(
                 let mut aborted_early = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if state.apply(cmd, Some(&trace_id)) {
-                        cancel.store(true, Ordering::Relaxed);
+                        cancel.store(true, Ordering::Release);
                         abort_notify.notify_waiters();
                         aborted_early = true;
                     }
@@ -338,12 +338,12 @@ async fn run_audio_worker(
                             match maybe_cmd {
                                 Some(cmd) => {
                                     if state.apply(cmd, Some(&trace_id)) {
-                                        cancel.store(true, Ordering::Relaxed);
+                                        cancel.store(true, Ordering::Release);
                                         abort_notify.notify_waiters();
                                     }
                                 }
                                 None => {
-                                    cancel.store(true, Ordering::Relaxed);
+                                    cancel.store(true, Ordering::Release);
                                     abort_notify.notify_waiters();
                                     return;
                                 }
@@ -356,7 +356,7 @@ async fn run_audio_worker(
                     *guard = None;
                 }
 
-                let was_cancelled = cancel.load(Ordering::Relaxed);
+                let was_cancelled = cancel.load(Ordering::Acquire);
                 if !was_cancelled && state.active_trace.as_deref() == Some(trace_id.as_str()) {
                     state.note_chunk_finished();
                     if meta.is_final {
@@ -399,25 +399,30 @@ async fn play_chunk(
     cancel: Arc<AtomicBool>,
     abort_notify: Arc<Notify>,
 ) {
-    if cancel.load(Ordering::Relaxed) {
+    // Register Notify waiter BEFORE checking cancel so notify_waiters() can never be missed.
+    let notified = abort_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    if cancel.load(Ordering::Acquire) {
         return;
     }
 
     let fetch_res = tokio::select! {
         biased;
-        _ = abort_notify.notified(), if !cancel.load(Ordering::Relaxed) => return,
+        _ = &mut notified => return,
         res = tokio::time::timeout(
             FETCH_AUDIO_TIMEOUT,
             grpc_client::fetch_audio(grpc_url, trace_id, &meta.audio_id),
         ) => res,
     };
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return;
     }
 
     if let Ok(Ok((pcm, rate))) = fetch_res {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return;
         }
         let effective_rate = if rate > 0 { rate } else { meta.sample_rate };

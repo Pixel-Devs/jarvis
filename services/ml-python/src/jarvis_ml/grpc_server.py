@@ -114,6 +114,12 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
             return
 
         for offset in range(0, total, CHUNK_BYTES):
+            if self._is_cancelled and self._is_cancelled(clip.trace_id):
+                await context.abort(
+                    grpc.StatusCode.CANCELLED,
+                    f"audio trace {clip.trace_id!r} was cancelled",
+                )
+                return
             end = min(offset + CHUNK_BYTES, total)
             yield audio_pb2.AudioChunk(
                 trace_id=request.trace_id or clip.trace_id,

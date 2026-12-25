@@ -421,7 +421,7 @@ pub async fn run_tui(
                 match maybe_term {
                     Some(Ok(TermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
                         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                            stop_active_audio_and_cancel(&client, &mut app, &mut handsfree_proc, &audio_player).await;
                             break;
                         }
                         if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -429,7 +429,7 @@ pub async fn run_tui(
                             continue;
                         }
                         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                            stop_active_audio_and_cancel(&client, &mut app, &mut handsfree_proc, &audio_player).await;
                             continue;
                         }
                         if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -477,11 +477,11 @@ pub async fn run_tui(
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/quit" | "/exit") {
-                                    stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                                    stop_active_audio_and_cancel(&client, &mut app, &mut handsfree_proc, &audio_player).await;
                                     break;
                                 }
                                 if matches!(text.as_str(), "/stop" | "/s") {
-                                    stop_active_audio_and_cancel(&client, &mut app, &audio_player).await;
+                                    stop_active_audio_and_cancel(&client, &mut app, &mut handsfree_proc, &audio_player).await;
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/handsfree" | "/hf") {
@@ -509,7 +509,7 @@ pub async fn run_tui(
                                     continue;
                                 }
 
-                                if let Err(err) = submit_prompt(&client, &mut app, &audio_player, &text).await {
+                                if let Err(err) = submit_prompt(&client, &mut app, &mut handsfree_proc, &audio_player, &text).await {
                                     app.status_note = Some(err);
                                 }
                             }
@@ -649,8 +649,12 @@ pub async fn run_tui(
             }
             maybe_frame = frame_rx.recv(), if app.handsfree_enabled => {
                 if let Some(frame) = maybe_frame {
-                    // Pause hands-free triggers while an Approval Gate modal awaits human input.
+                    // Pause hands-free triggers while an Approval Gate modal awaits human input,
+                    // resetting processor state so pre-approval audio does not linger on resume.
                     if !app.pending_confirms.is_empty() {
+                        if let Some(proc) = handsfree_proc.as_mut() {
+                            proc.reset();
+                        }
                         continue;
                     }
                     if let Some(proc) = handsfree_proc.as_mut() {
@@ -689,6 +693,11 @@ pub async fn run_tui(
                                     app.status_note = Some("Barge-in: listening to new command".to_string());
                                 }
                                 HandsFreeAction::UtteranceReady { trace_id, pcm_bytes } => {
+                                    if app.is_cancelled(&trace_id)
+                                        || app.active_trace_id.as_deref() != Some(trace_id.as_str())
+                                    {
+                                        continue;
+                                    }
                                     app.activity = ActivityState::Thinking;
                                     app.status_note = Some("Transcribing hands-free audio...".to_string());
                                     // Activate trace before gRPC TranscribeStream so fast audio.play events
@@ -719,9 +728,12 @@ pub async fn run_tui(
                                     });
                                 }
                                 HandsFreeAction::UtteranceDiscarded { trace_id } => {
-                                    if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
-                                        app.active_trace_id = None;
+                                    if app.is_cancelled(&trace_id)
+                                        || app.active_trace_id.as_deref() != Some(trace_id.as_str())
+                                    {
+                                        continue;
                                     }
+                                    app.active_trace_id = None;
                                     audio_player.stop_if_trace(&trace_id);
                                     app.activity = ActivityState::Listening;
                                     app.status_note = Some("Hands-free listening".to_string());
@@ -781,26 +793,30 @@ async fn resolve_pending_confirm(
 async fn stop_active_audio_and_cancel(
     client: &async_nats::Client,
     app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
     audio_player: &AudioPlayerHandle,
 ) {
     let target = app
         .active_trace_id
         .take()
         .or_else(|| audio_player.active_trace_id());
-    audio_player.stop();
-    if let Some(tid) = target {
-        app.mark_cancelled(tid.clone());
-        if let Err(err) = publish_agent_cancel(client, &tid, CancelReason::UserStop).await {
-            app.status_note = Some(format!("Audio stopped (cancel warning: {err})"));
-            return;
-        }
+    if let Some(proc) = handsfree_proc.as_mut() {
+        proc.reset();
     }
+    audio_player.stop();
     if app.recording.is_none() {
         app.activity = if app.handsfree_enabled {
             ActivityState::Listening
         } else {
             ActivityState::Idle
         };
+    }
+    if let Some(tid) = target {
+        app.mark_cancelled(tid.clone());
+        if let Err(err) = publish_agent_cancel(client, &tid, CancelReason::UserStop).await {
+            app.status_note = Some(format!("Audio stopped (cancel warning: {err})"));
+            return;
+        }
     }
     app.status_note = Some("Audio & active trace stopped".to_string());
 }
@@ -832,7 +848,11 @@ fn toggle_handsfree(
 ) {
     if app.handsfree_enabled {
         disable_handsfree(app, handsfree_proc, frame_rx);
-        app.activity = ActivityState::Idle;
+        if app.activity == ActivityState::Listening
+            || (app.activity == ActivityState::Recording && app.recording.is_none())
+        {
+            app.activity = ActivityState::Idle;
+        }
         app.status_note = Some("Hands-free disabled".to_string());
         return;
     }
@@ -872,12 +892,16 @@ fn toggle_handsfree(
 async fn submit_prompt(
     client: &async_nats::Client,
     app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
     audio_player: &AudioPlayerHandle,
     text: &str,
 ) -> Result<(), String> {
     if app.recording.is_some() {
         app.status_note = Some("Stop PTT recording before sending a text prompt".to_string());
         return Ok(());
+    }
+    if let Some(proc) = handsfree_proc.as_mut() {
+        proc.reset();
     }
     if let Some(prev) = app.active_trace_id.take() {
         app.mark_cancelled(prev.clone());

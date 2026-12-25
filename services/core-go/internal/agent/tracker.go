@@ -49,6 +49,7 @@ func (t *TraceTracker) Register(traceID string, cancel context.CancelFunc) func(
 	t.mu.Lock()
 	if _, ok := t.cancelled[traceID]; ok {
 		delete(t.cancelled, traceID)
+		t.removeFromCancelOrderLocked(traceID)
 		preCancelled = true
 	} else {
 		t.nextID++
@@ -106,12 +107,24 @@ func (t *TraceTracker) Cancel(targetTraceID string) bool {
 		}
 		for len(t.cancelOrder) > limit {
 			oldest := t.cancelOrder[0]
+			t.cancelOrder[0] = ""
 			t.cancelOrder = t.cancelOrder[1:]
 			delete(t.cancelled, oldest)
 		}
 	}
 	t.mu.Unlock()
 	return false
+}
+
+func (t *TraceTracker) removeFromCancelOrderLocked(traceID string) {
+	for i, id := range t.cancelOrder {
+		if id == traceID {
+			copy(t.cancelOrder[i:], t.cancelOrder[i+1:])
+			t.cancelOrder[len(t.cancelOrder)-1] = ""
+			t.cancelOrder = t.cancelOrder[:len(t.cancelOrder)-1]
+			return
+		}
+	}
 }
 
 // ActiveCount returns the number of currently registered in-flight traces.

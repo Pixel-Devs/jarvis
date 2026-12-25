@@ -102,4 +102,22 @@ func TestTraceTracker_EarlyCancelTombstoneAndDuplicateReplacement(t *testing.T) 
 	if !tracker.Cancel("trace-dup") || ctxB.Err() != context.Canceled {
 		t.Fatal("expected newer generation to cancel cleanly")
 	}
+
+	// Consuming a tombstone must remove it from cancelOrder so reusing the same ID later
+	// cannot self-evict when the FIFO reaches maxCancelled.
+	tracker.Cancel("trace-reuse")
+	reuseCtx1, reuseCancel1 := context.WithCancel(context.Background())
+	tracker.Register("trace-reuse", reuseCancel1)
+	if reuseCtx1.Err() != context.Canceled {
+		t.Fatalf("expected first reused trace to be canceled, got %v", reuseCtx1.Err())
+	}
+	for i := 0; i < defaultMaxCancelledTombstones-1; i++ {
+		tracker.Cancel("filler-" + string(rune('a'+i%26)) + string(rune('0'+i/26)))
+	}
+	tracker.Cancel("trace-reuse")
+	reuseCtx2, reuseCancel2 := context.WithCancel(context.Background())
+	tracker.Register("trace-reuse", reuseCancel2)
+	if reuseCtx2.Err() != context.Canceled {
+		t.Fatalf("expected second reused trace tombstone to survive FIFO fill, got %v", reuseCtx2.Err())
+	}
 }

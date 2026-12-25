@@ -197,6 +197,13 @@ func main() {
 				wg.Done()
 			}()
 
+			if baseCtx.Err() != nil {
+				if errors.Is(baseCtx.Err(), context.Canceled) {
+					logger.Info("agent request cancelled before dispatch", "trace_id", e.TraceID)
+				}
+				return
+			}
+
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
