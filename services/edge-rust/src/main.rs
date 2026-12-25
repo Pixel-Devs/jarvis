@@ -87,8 +87,10 @@ fn print_usage() {
            RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)\n  \
            SILERO_VAD_MODEL_PATH      Optional path to silero_vad.onnx\n  \
            WAKE_MODEL_PATH            Optional path to wake word .onnx model\n  \
+           ORT_DYLIB_PATH             Optional path to libonnxruntime.so\n  \
            VAD_SILENCE_MS             Silence endpointing duration in ms (default: 900)\n  \
-           BARGE_IN_ENABLED           Enable barge-in interruption (default: true)"
+           BARGE_IN_ENABLED           Enable barge-in interruption (default: true)\n  \
+           BARGE_IN_RMS_THRESHOLD     RMS threshold for barge-in echo rejection (default: 0.045)"
     );
 }
 
@@ -155,8 +157,11 @@ async fn run_handsfree_loop(
         eprintln!("[handsfree] {w}");
     }
 
-    let mut processor =
-        HandsFreeProcessor::new(vad_engine, wake_engine, HandsFreeConfig::from_env());
+    let mut processor = HandsFreeProcessor::new(
+        vad_engine,
+        wake_engine,
+        HandsFreeConfig::from_env_with_playback(playback_enabled),
+    );
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(128);
     let _input_stream = ContinuousInputStream::start(frame_tx)?;
     let (stt_tx, mut stt_rx) = mpsc::unbounded_channel::<(String, Result<String, String>)>();
@@ -170,7 +175,7 @@ async fn run_handsfree_loop(
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                if let Some(tid) = active_trace_id.take() {
+                if let Some(tid) = active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
                     let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
                 }
                 audio_player.stop();
@@ -185,11 +190,12 @@ async fn run_handsfree_loop(
                 for action in processor.process_frame(&frame, is_speaking) {
                     match action {
                         HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
-                            play_wake_beep_async(playback_enabled);
                             if let Some(prev) = active_trace_id.take() {
                                 let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
                             }
+                            // Stop any active playback before opening the local wake beep stream.
                             audio_player.stop();
+                            play_wake_beep_async(playback_enabled);
                             active_trace_id = Some(trace_id.clone());
                             if let Err(err) = publish_audio_wake(&client, &trace_id, &keyword, confidence, engine).await {
                                 eprintln!("[handsfree] warning: {err}");
@@ -197,8 +203,12 @@ async fn run_handsfree_loop(
                             println!("[wake | trace={trace_id}] listening...");
                         }
                         HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
+                            // Capture target before audio_player.stop() clears active_trace_id().
+                            let target = active_trace_id
+                                .take()
+                                .or_else(|| audio_player.active_trace_id());
                             audio_player.stop();
-                            if let Some(target) = active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
+                            if let Some(target) = target {
                                 if let Err(err) = publish_agent_cancel(&client, &target, reason).await {
                                     eprintln!("[handsfree] warning: {err}");
                                 }
@@ -259,22 +269,23 @@ async fn run_handsfree_loop(
                 }
             }
             maybe_resp = resp_sub.next() => {
-                if let Some(msg) = maybe_resp {
-                    if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
-                        if active_trace_id.as_deref() == Some(env.trace_id.as_str()) {
-                            if reply.is_final {
-                                let expected_audio_count =
-                                    if reply.text.trim().is_empty() || reply.error.is_some() {
-                                        reply.seq
-                                    } else {
-                                        reply.seq + 1
-                                    };
-                                audio_player
-                                    .mark_final_seq(env.trace_id.clone(), expected_audio_count);
-                            }
-                            if !reply.text.trim().is_empty() || reply.error.is_some() {
-                                print_reply(&env.trace_id, &reply);
-                            }
+                let Some(msg) = maybe_resp else {
+                    return Err("NATS response subscription closed".to_string());
+                };
+                if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
+                    if active_trace_id.as_deref() == Some(env.trace_id.as_str()) {
+                        if reply.is_final {
+                            let expected_audio_count =
+                                if reply.text.trim().is_empty() || reply.error.is_some() {
+                                    reply.seq
+                                } else {
+                                    reply.seq + 1
+                                };
+                            audio_player
+                                .mark_final_seq(env.trace_id.clone(), expected_audio_count);
+                        }
+                        if !reply.text.trim().is_empty() || reply.error.is_some() {
+                            print_reply(&env.trace_id, &reply);
                         }
                     }
                 }
@@ -482,13 +493,12 @@ async fn play_tts_blocking(
     }
 }
 
-async fn send_text_and_wait(
+async fn send_text_and_wait_with_env(
     client: &async_nats::Client,
     resp_sub: &mut Subscriber,
-    prompt: &str,
+    env: Envelope,
     timeout: Duration,
 ) -> Result<(String, AgentReply), String> {
-    let env = Envelope::new_input_text(prompt);
     let trace_id = env.trace_id.clone();
     let payload =
         serde_json::to_vec(&env).map_err(|err| format!("failed to serialize request: {err}"))?;
@@ -505,6 +515,15 @@ async fn send_text_and_wait(
     eprintln!("[thinking | trace={trace_id}] ...");
     let reply = wait_for_agent_reply(resp_sub, &trace_id, timeout).await?;
     Ok((trace_id, reply))
+}
+
+async fn send_text_and_wait(
+    client: &async_nats::Client,
+    resp_sub: &mut Subscriber,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(String, AgentReply), String> {
+    send_text_and_wait_with_env(client, resp_sub, Envelope::new_input_text(prompt), timeout).await
 }
 
 async fn run_push_to_talk(
@@ -606,6 +625,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    let quiet_stderr = matches!(mode, CliMode::Tui);
     let (audio_tx, _) = broadcast::channel::<AudioPlayEvent>(64);
     let audio_tx_clone = audio_tx.clone();
     tokio::spawn(async move {
@@ -618,7 +638,9 @@ async fn main() -> ExitCode {
                     });
                 }
                 Err(err) => {
-                    eprintln!("warning: ignored invalid audio.play event: {err}");
+                    if !quiet_stderr {
+                        eprintln!("warning: ignored invalid audio.play event: {err}");
+                    }
                 }
             }
         }
@@ -755,6 +777,9 @@ async fn main() -> ExitCode {
                                 }
                                 if matches!(trimmed, "/quit" | "/exit") {
                                     cancel_active_audio(&mut active_audio);
+                                    if let Some(tid) = last_trace_id.take() {
+                                        let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                    }
                                     println!("bye.");
                                     break;
                                 }
@@ -804,17 +829,21 @@ async fn main() -> ExitCode {
                                     continue;
                                 }
 
+                                cancel_active_audio(&mut active_audio);
                                 if let Some(tid) = last_trace_id.take() {
                                     let _ = publish_agent_cancel(&client, &tid, CancelReason::NewInput).await;
                                 }
+                                let req_env = Envelope::new_input_text(trimmed);
+                                let req_trace_id = req_env.trace_id.clone();
                                 let audio_rx = audio_tx.subscribe();
                                 tokio::select! {
                                     _ = tokio::signal::ctrl_c() => {
                                         cancel_active_audio(&mut active_audio);
+                                        let _ = publish_agent_cancel(&client, &req_trace_id, CancelReason::UserStop).await;
                                         println!("\nbye.");
                                         break;
                                     }
-                                    res = send_text_and_wait(&client, &mut resp_sub, trimmed, timeout) => {
+                                    res = send_text_and_wait_with_env(&client, &mut resp_sub, req_env, timeout) => {
                                         match res {
                                             Ok((trace_id, reply)) => {
                                                 print_reply(&trace_id, &reply);
@@ -836,6 +865,9 @@ async fn main() -> ExitCode {
                             }
                             Ok(None) => {
                                 cancel_active_audio(&mut active_audio);
+                                if let Some(tid) = last_trace_id.take() {
+                                    let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                }
                                 println!("\nbye.");
                                 break;
                             }

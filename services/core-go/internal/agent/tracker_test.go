@@ -67,3 +67,39 @@ func TestTraceTracker_CancelTargetsOnlyRequestedTrace(t *testing.T) {
 		t.Fatalf("expected 0 active traces after unregister, got %d", tracker.ActiveCount())
 	}
 }
+
+func TestTraceTracker_EarlyCancelTombstoneAndDuplicateReplacement(t *testing.T) {
+	tracker := NewTraceTracker()
+
+	// Early cancel before Register must tombstone and cancel immediately upon Register.
+	if tracker.Cancel("trace-early") {
+		t.Fatal("expected early Cancel to return false")
+	}
+	earlyCtx, earlyCancel := context.WithCancel(context.Background())
+	unregEarly := tracker.Register("trace-early", earlyCancel)
+	defer unregEarly()
+	if earlyCtx.Err() != context.Canceled {
+		t.Fatalf("expected early-canceled trace to be canceled on Register, got %v", earlyCtx.Err())
+	}
+	if tracker.ActiveCount() != 0 {
+		t.Fatalf("expected 0 active traces after tombstone consume, got %d", tracker.ActiveCount())
+	}
+
+	// Duplicate Register cancels previous generation and stale unregister must not drop newer entry.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	unregA := tracker.Register("trace-dup", cancelA)
+	ctxB, cancelB := context.WithCancel(context.Background())
+	unregB := tracker.Register("trace-dup", cancelB)
+	defer unregB()
+
+	if ctxA.Err() != context.Canceled {
+		t.Fatalf("expected superseded trace to be canceled, got %v", ctxA.Err())
+	}
+	unregA() // stale unregister
+	if tracker.ActiveCount() != 1 {
+		t.Fatalf("expected newer generation to stay registered, got %d", tracker.ActiveCount())
+	}
+	if !tracker.Cancel("trace-dup") || ctxB.Err() != context.Canceled {
+		t.Fatal("expected newer generation to cancel cleanly")
+	}
+}

@@ -105,7 +105,7 @@
     },
     "AudioWakePayload": {
       "type": "object",
-      "description": "Payload de jarvis.audio.wake (edge-rust -> core-go, ml-python, TUI) emitido ao detectar wake word ou ativação hands-free.",
+      "description": "Payload de jarvis.audio.wake emitido pelo edge-rust ao detectar wake word ou ativação hands-free (telemetria/observabilidade no barramento NATS).",
       "required": ["keyword", "confidence", "engine"],
       "properties": {
         "keyword": { "type": "string", "minLength": 1 },

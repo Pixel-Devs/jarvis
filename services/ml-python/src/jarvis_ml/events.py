@@ -9,6 +9,8 @@ SUBJECT_AGENT_CANCEL = "jarvis.agent.cancel"
 SUBJECT_AUDIO_PLAY = "jarvis.audio.play"
 SUBJECT_SYS_STATE_ML = "jarvis.sys.state.ml-python"
 
+VALID_PRIORITIES = frozenset({"low", "normal", "high"})
+REQUIRED_ENVELOPE_KEYS = frozenset({"trace_id", "timestamp", "source", "priority", "payload"})
 VALID_CANCEL_REASONS = frozenset({"barge_in", "user_stop", "new_input"})
 
 
@@ -115,6 +117,7 @@ def parse_agent_response(raw: bytes) -> AgentResponseChunk | None:
     payload = env.get("payload")
     if not isinstance(trace_id, str) or not trace_id.strip():
         return None
+    clean_trace_id = trace_id.strip()
     if not isinstance(payload, dict):
         return None
 
@@ -134,18 +137,25 @@ def parse_agent_response(raw: bytes) -> AgentResponseChunk | None:
     clean_text = text.strip() if isinstance(text, str) else ""
     if not clean_text:
         if is_final:
-            return AgentResponseChunk(trace_id=trace_id, text="", seq=seq, is_final=True)
+            return AgentResponseChunk(trace_id=clean_trace_id, text="", seq=seq, is_final=True)
         return None
 
     return AgentResponseChunk(
-        trace_id=trace_id,
+        trace_id=clean_trace_id,
         text=clean_text,
         seq=seq,
         is_final=is_final,
     )
 
 
-def parse_cancel_event(raw: bytes) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class CancelEvent:
+    trace_id: str
+    target_trace_id: str
+    reason: str
+
+
+def parse_cancel_event(raw: bytes) -> CancelEvent | None:
     try:
         env = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -154,7 +164,23 @@ def parse_cancel_event(raw: bytes) -> tuple[str, str] | None:
     if not isinstance(env, dict):
         return None
 
+    if set(env.keys()) != REQUIRED_ENVELOPE_KEYS:
+        return None
+
+    trace_id = env.get("trace_id")
+    timestamp = env.get("timestamp")
+    source = env.get("source")
+    priority = env.get("priority")
     payload = env.get("payload")
+
+    if not isinstance(trace_id, str) or not trace_id.strip():
+        return None
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        return None
+    if not isinstance(source, str) or not source.strip():
+        return None
+    if not isinstance(priority, str) or priority not in VALID_PRIORITIES:
+        return None
     if not isinstance(payload, dict):
         return None
 
@@ -163,10 +189,11 @@ def parse_cancel_event(raw: bytes) -> tuple[str, str] | None:
         return None
 
     reason = payload.get("reason")
-    if not isinstance(reason, str):
-        return None
-    clean_reason = reason.strip()
-    if clean_reason not in VALID_CANCEL_REASONS:
+    if not isinstance(reason, str) or reason not in VALID_CANCEL_REASONS:
         return None
 
-    return target_trace_id.strip(), clean_reason
+    return CancelEvent(
+        trace_id=trace_id.strip(),
+        target_trace_id=target_trace_id.strip(),
+        reason=reason,
+    )

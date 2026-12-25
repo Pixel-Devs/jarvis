@@ -102,10 +102,12 @@ impl Envelope {
     ) -> Self {
         let mut payload = Map::new();
         payload.insert("keyword".to_string(), Value::String(keyword.to_string()));
-        payload.insert(
-            "confidence".to_string(),
-            Value::from(confidence.clamp(0.0, 1.0) as f64),
-        );
+        let safe_conf = if confidence.is_finite() {
+            confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        payload.insert("confidence".to_string(), Value::from(safe_conf as f64));
         payload.insert(
             "engine".to_string(),
             Value::String(engine.as_str().to_string()),
@@ -710,6 +712,16 @@ mod tests {
         assert_eq!(parsed_wake.keyword, "jarvis");
         assert_eq!(parsed_wake.engine, WakeEngineKind::Energy);
         assert!((parsed_wake.confidence - 0.92).abs() < 1e-5);
+
+        let nan_wake = Envelope::new_audio_wake(
+            "019af000-0000-7000-8000-000000000202",
+            "jarvis",
+            f32::NAN,
+            WakeEngineKind::Ort,
+        );
+        let nan_bytes = serde_json::to_vec(&nan_wake).expect("serialize nan wake");
+        let parsed_nan = parse_audio_wake(&nan_bytes).expect("NaN confidence must normalize to 0.0");
+        assert_eq!(parsed_nan.confidence, 0.0);
 
         let bad_wake = br#"{
             "trace_id": "t1",

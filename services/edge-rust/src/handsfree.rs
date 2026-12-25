@@ -14,6 +14,8 @@ pub struct HandsFreeConfig {
     pub barge_in_enabled: bool,
     pub barge_in_frames: usize,
     pub barge_in_rms_threshold: f32,
+    pub post_tts_cooldown_frames: usize,
+    pub post_wake_suppress_frames: usize,
 }
 
 impl Default for HandsFreeConfig {
@@ -24,12 +26,14 @@ impl Default for HandsFreeConfig {
             barge_in_enabled: true,
             barge_in_frames: 4,
             barge_in_rms_threshold: 0.045,
+            post_tts_cooldown_frames: 9, // ~288ms anti-echo tail guard after TTS finishes
+            post_wake_suppress_frames: 7, // ~224ms anti-chime guard in Ort/Manual wake mode
         }
     }
 }
 
 impl HandsFreeConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env_with_playback(playback_enabled: bool) -> Self {
         let defaults = Self::default();
         let silence_ms = std::env::var("VAD_SILENCE_MS")
             .ok()
@@ -62,6 +66,16 @@ impl HandsFreeConfig {
             barge_in_enabled,
             barge_in_frames,
             barge_in_rms_threshold,
+            post_tts_cooldown_frames: if playback_enabled {
+                defaults.post_tts_cooldown_frames
+            } else {
+                0
+            },
+            post_wake_suppress_frames: if playback_enabled {
+                defaults.post_wake_suppress_frames
+            } else {
+                0
+            },
         }
     }
 
@@ -116,6 +130,9 @@ pub struct HandsFreeProcessor {
     saw_speech: bool,
     silence_streak: usize,
     barge_in_streak: usize,
+    was_speaking: bool,
+    post_tts_cooldown: usize,
+    post_wake_suppress: usize,
 }
 
 impl HandsFreeProcessor {
@@ -136,6 +153,9 @@ impl HandsFreeProcessor {
             saw_speech: false,
             silence_streak: 0,
             barge_in_streak: 0,
+            was_speaking: false,
+            post_tts_cooldown: 0,
+            post_wake_suppress: 0,
         }
     }
 
@@ -157,6 +177,9 @@ impl HandsFreeProcessor {
         self.saw_speech = false;
         self.silence_streak = 0;
         self.barge_in_streak = 0;
+        self.was_speaking = false;
+        self.post_tts_cooldown = 0;
+        self.post_wake_suppress = 0;
         self.vad.reset();
         self.wake.reset();
     }
@@ -168,12 +191,27 @@ impl HandsFreeProcessor {
         }
 
         if self.state == HandsFreeState::Listening {
-            if self.pre_roll.len() >= PRE_ROLL_FRAMES {
-                self.pre_roll.pop_front();
+            // Handle speaking state transitions to prevent stale TTS echo / LSTM state
+            // from triggering false wakes right after Jarvis stops speaking.
+            if is_speaking && !self.was_speaking {
+                self.wake.reset();
+                self.pre_roll.clear();
+                self.post_tts_cooldown = 0;
+            } else if !is_speaking && self.was_speaking {
+                self.vad.reset();
+                self.wake.reset();
+                self.pre_roll.clear();
+                self.barge_in_streak = 0;
+                self.post_tts_cooldown = self.config.post_tts_cooldown_frames;
             }
-            self.pre_roll.push_back(frame_16k.to_vec());
+            self.was_speaking = is_speaking;
 
             if is_speaking {
+                if self.pre_roll.len() >= PRE_ROLL_FRAMES {
+                    self.pre_roll.pop_front();
+                }
+                self.pre_roll.push_back(frame_16k.to_vec());
+
                 if self.config.barge_in_enabled {
                     let rms = compute_rms(frame_16k);
                     let speech = self.vad.is_speech(frame_16k);
@@ -181,8 +219,9 @@ impl HandsFreeProcessor {
                         self.barge_in_streak += 1;
                         if self.barge_in_streak >= self.config.barge_in_frames {
                             self.barge_in_streak = 0;
+                            self.was_speaking = false;
                             let new_trace_id = Uuid::now_v7().to_string();
-                            self.begin_recording(new_trace_id.clone(), true);
+                            self.begin_recording(new_trace_id.clone(), true, 0);
                             actions.push(HandsFreeAction::BargeInDetected {
                                 new_trace_id,
                                 reason: CancelReason::BargeIn,
@@ -197,6 +236,16 @@ impl HandsFreeProcessor {
                 return actions;
             }
 
+            if self.post_tts_cooldown > 0 {
+                self.post_tts_cooldown -= 1;
+                return actions;
+            }
+
+            if self.pre_roll.len() >= PRE_ROLL_FRAMES {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(frame_16k.to_vec());
+
             self.barge_in_streak = 0;
             if let Some(confidence) = self.wake.detect(frame_16k) {
                 let trace_id = Uuid::now_v7().to_string();
@@ -205,7 +254,12 @@ impl HandsFreeProcessor {
                 // In energy-fallback mode there is no separate wake keyword: the triggering
                 // frames already belong to the user's utterance (copied via pre_roll).
                 let saw_speech_already = engine == WakeEngineKind::Energy;
-                self.begin_recording(trace_id.clone(), saw_speech_already);
+                let suppress = if saw_speech_already {
+                    0
+                } else {
+                    self.config.post_wake_suppress_frames
+                };
+                self.begin_recording(trace_id.clone(), saw_speech_already, suppress);
                 actions.push(HandsFreeAction::WakeDetected {
                     trace_id,
                     keyword,
@@ -213,6 +267,12 @@ impl HandsFreeProcessor {
                     engine,
                 });
             }
+            return actions;
+        }
+
+        // Ignore wake-chime echo frames immediately after Ort/Manual wake acknowledgment.
+        if self.post_wake_suppress > 0 {
+            self.post_wake_suppress -= 1;
             return actions;
         }
 
@@ -251,10 +311,12 @@ impl HandsFreeProcessor {
             self.saw_speech = false;
             self.silence_streak = 0;
             self.barge_in_streak = 0;
+            self.post_wake_suppress = 0;
             self.vad.reset();
             self.wake.reset();
 
-            if had_speech && pcm_bytes.len() >= TARGET_SAMPLE_RATE as usize / 10 {
+            // Require at least 100ms of 16kHz 16-bit PCM (3200 bytes).
+            if had_speech && pcm_bytes.len() >= (TARGET_SAMPLE_RATE as usize * 2) / 10 {
                 actions.push(HandsFreeAction::UtteranceReady {
                     trace_id,
                     pcm_bytes,
@@ -267,17 +329,28 @@ impl HandsFreeProcessor {
         actions
     }
 
-    fn begin_recording(&mut self, trace_id: String, saw_speech_already: bool) {
+    fn begin_recording(
+        &mut self,
+        trace_id: String,
+        saw_speech_already: bool,
+        post_wake_suppress: usize,
+    ) {
         self.state = HandsFreeState::Recording;
         self.active_trace_id = Some(trace_id);
         self.recorded_samples.clear();
-        for frame in self.pre_roll.drain(..) {
-            self.recorded_samples.extend_from_slice(&frame);
+        if saw_speech_already {
+            for frame in self.pre_roll.drain(..) {
+                self.recorded_samples.extend_from_slice(&frame);
+            }
+        } else {
+            self.pre_roll.clear();
+            self.vad.reset();
         }
         self.recorded_frames = self.recorded_samples.len() / VAD_FRAME_SAMPLES;
         self.saw_speech = saw_speech_already;
         self.silence_streak = 0;
         self.barge_in_streak = 0;
+        self.post_wake_suppress = post_wake_suppress;
     }
 }
 
@@ -297,6 +370,8 @@ mod tests {
             barge_in_enabled: true,
             barge_in_frames: 4,
             barge_in_rms_threshold: 0.045,
+            post_tts_cooldown_frames: 0,
+            post_wake_suppress_frames: 0,
         };
         let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
 
@@ -354,6 +429,8 @@ mod tests {
             barge_in_enabled: true,
             barge_in_frames: 4,
             barge_in_rms_threshold: 0.05,
+            post_tts_cooldown_frames: 0,
+            post_wake_suppress_frames: 0,
         };
         let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
 
@@ -393,6 +470,8 @@ mod tests {
             barge_in_enabled: true,
             barge_in_frames: 4,
             barge_in_rms_threshold: 0.045,
+            post_tts_cooldown_frames: 0,
+            post_wake_suppress_frames: 0,
         };
         let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
 
@@ -448,6 +527,7 @@ mod tests {
         let vad = Box::new(EnergyVad::new(0.02, 2, 1));
         let wake = Box::new(StubOrtWake { armed: true });
         let cfg = HandsFreeConfig::default();
+        let suppress = cfg.post_wake_suppress_frames;
         let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
         let silence = vec![0.0f32; VAD_FRAME_SAMPLES];
 
@@ -461,7 +541,7 @@ mod tests {
         ));
 
         let mut discarded = false;
-        for _ in 0..(NO_SPEECH_TIMEOUT_FRAMES + 2) {
+        for _ in 0..(NO_SPEECH_TIMEOUT_FRAMES + suppress + 2) {
             let acts = proc.process_frame(&silence, false);
             if matches!(acts.as_slice(), [HandsFreeAction::UtteranceDiscarded { .. }]) {
                 discarded = true;
@@ -469,5 +549,57 @@ mod tests {
             }
         }
         assert!(discarded, "expected UtteranceDiscarded when silent after Ort wake");
+    }
+
+    #[test]
+    fn post_tts_cooldown_and_post_wake_suppress_block_echo() {
+        // 1. Post-TTS cooldown ignores speaker tail echo right after is_speaking becomes false.
+        let vad = Box::new(EnergyVad::new(0.02, 2, 1));
+        let wake = Box::new(VadFallbackWake::new("jarvis".to_string(), 0.02, 2));
+        let cfg = HandsFreeConfig {
+            post_tts_cooldown_frames: 4,
+            ..HandsFreeConfig::default()
+        };
+        let mut proc = HandsFreeProcessor::new(vad, wake, cfg);
+        let echo = vec![0.03f32; VAD_FRAME_SAMPLES];
+
+        assert!(proc.process_frame(&echo, true).is_empty());
+        // First 4 frames after TTS stops must be suppressed.
+        for _ in 0..4 {
+            assert!(proc.process_frame(&echo, false).is_empty());
+        }
+        // Subsequent speech triggers normally.
+        assert!(proc.process_frame(&echo, false).is_empty());
+        let acts = proc.process_frame(&echo, false);
+        assert!(matches!(acts.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+
+        // 2. Post-wake chime suppression ignores loud chime echo in Ort mode.
+        let vad2 = Box::new(EnergyVad::new(0.015, 2, 1));
+        let wake2 = Box::new(StubOrtWake { armed: true });
+        let cfg2 = HandsFreeConfig {
+            post_wake_suppress_frames: 5,
+            ..HandsFreeConfig::default()
+        };
+        let mut proc2 = HandsFreeProcessor::new(vad2, wake2, cfg2);
+        let silence = vec![0.0f32; VAD_FRAME_SAMPLES];
+        let chime_echo = vec![0.1f32; VAD_FRAME_SAMPLES];
+
+        let w = proc2.process_frame(&silence, false);
+        assert!(matches!(w.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+        // 5 frames of chime echo must be blanked without flipping saw_speech.
+        for _ in 0..5 {
+            assert!(proc2.process_frame(&chime_echo, false).is_empty());
+        }
+        let mut discarded = false;
+        for _ in 0..(NO_SPEECH_TIMEOUT_FRAMES + 2) {
+            if matches!(
+                proc2.process_frame(&silence, false).as_slice(),
+                [HandsFreeAction::UtteranceDiscarded { .. }]
+            ) {
+                discarded = true;
+                break;
+            }
+        }
+        assert!(discarded, "chime echo should not falsely trigger speech");
     }
 }

@@ -111,7 +111,7 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         working-directory: services/ml-python
         run: |
-          uv sync
+          uv sync --frozen
           mkdir -p src/jarvis_ml/proto
           touch src/jarvis_ml/proto/__init__.py
           uv run python -m grpc_tools.protoc \

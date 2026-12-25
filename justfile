@@ -26,11 +26,12 @@ logs service="":
 pull-local-model model="qwen3:4b":
     docker exec -it jarvis-ollama ollama pull {{model}}
 
-# Baixa o modelo Silero VAD (ONNX) para escuta hands-free no edge-rust
+# Baixa o modelo Silero VAD v5.1.2 (ONNX) para escuta hands-free no edge-rust
 pull-voice-models:
     mkdir -p .cache/jarvis/models
-    curl -fL "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx" -o .cache/jarvis/models/silero_vad.onnx
-    @echo "Saved .cache/jarvis/models/silero_vad.onnx"
+    curl -fL "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx" -o .cache/jarvis/models/silero_vad.onnx.tmp
+    mv -f .cache/jarvis/models/silero_vad.onnx.tmp .cache/jarvis/models/silero_vad.onnx
+    @echo "Saved .cache/jarvis/models/silero_vad.onnx (v5.1.2)"
 
 # Roda o edge-rust NATIVAMENTE no host (microfone + fone + CLI/TUI)
 edge:

@@ -126,6 +126,14 @@ func (c *NATSConfirmer) HandleReplyMessage(data []byte) {
 // RequestApproval publishes a confirmation request on jarvis.agent.confirm and blocks
 // until approved, denied, or timed out (fail-closed).
 func (c *NATSConfirmer) RequestApproval(ctx context.Context, req ConfirmRequest) (ConfirmDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return ConfirmDecision{
+			Approved: false,
+			Decision: "error",
+			Reason:   err.Error(),
+		}, err
+	}
+
 	confirmUUID, err := uuid.NewV7()
 	if err != nil {
 		confirmUUID = uuid.New()
@@ -199,6 +207,14 @@ func (c *NATSConfirmer) RequestApproval(ctx context.Context, req ConfirmRequest)
 
 	select {
 	case reply := <-replyCh:
+		if err := ctx.Err(); err != nil {
+			return ConfirmDecision{
+				ConfirmID: confirmID,
+				Approved:  false,
+				Decision:  "error",
+				Reason:    err.Error(),
+			}, err
+		}
 		if reply.Decision == "approve" {
 			return ConfirmDecision{
 				ConfirmID: confirmID,

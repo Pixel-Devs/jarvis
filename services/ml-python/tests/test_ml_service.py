@@ -6,6 +6,7 @@ import time
 from jarvis_ml.audio_store import AudioClip, AudioStore
 from jarvis_ml.events import (
     AgentResponseChunk,
+    CancelEvent,
     make_audio_play_envelope,
     make_input_text_envelope,
     make_sys_state_envelope,
@@ -208,15 +209,42 @@ def test_parse_cancel_event():
                 "payload": {"target_trace_id": "trace-abc", "reason": reason},
             }
         ).encode("utf-8")
-        assert parse_cancel_event(raw) == ("trace-abc", reason)
+        assert parse_cancel_event(raw) == CancelEvent("evt-1", "trace-abc", reason)
 
     for bad_payload in (
         {},
         {"target_trace_id": "", "reason": "barge_in"},
         {"target_trace_id": "trace-abc", "reason": "unknown"},
+        {"target_trace_id": "trace-abc", "reason": " barge_in "},
     ):
-        raw = json.dumps({"trace_id": "evt", "payload": bad_payload}).encode("utf-8")
+        raw = json.dumps(
+            {
+                "trace_id": "evt",
+                "timestamp": "2026-12-24T19:00:00Z",
+                "source": "edge-rust/tui",
+                "priority": "high",
+                "payload": bad_payload,
+            }
+        ).encode("utf-8")
         assert parse_cancel_event(raw) is None
+
+    # Reject envelopes missing required top-level fields or with unknown top-level keys.
+    missing_fields = json.dumps(
+        {"trace_id": "evt", "payload": {"target_trace_id": "trace-abc", "reason": "barge_in"}}
+    ).encode("utf-8")
+    assert parse_cancel_event(missing_fields) is None
+
+    extra_field = json.dumps(
+        {
+            "trace_id": "evt",
+            "timestamp": "2026-12-24T19:00:00Z",
+            "source": "edge-rust/tui",
+            "priority": "high",
+            "payload": {"target_trace_id": "trace-abc", "reason": "barge_in"},
+            "unexpected": True,
+        }
+    ).encode("utf-8")
+    assert parse_cancel_event(extra_field) is None
 
     assert parse_cancel_event(b"not-json") is None
 
@@ -304,5 +332,66 @@ def test_tts_dispatcher_cancel_wakes_idle_worker_immediately():
 
         assert elapsed < 0.5
         assert len(published) == 1
+        # Evicted from AudioStore when trace-wait was cancelled.
+        assert store.get("trace-wait:0") is None
+
+        # Duplicate cancel and pre-chunk cancel are safe and drop late chunks.
+        dispatcher.cancel_trace("trace-wait")
+        dispatcher.cancel_trace("trace-pre")
+        await dispatcher.enqueue(AgentResponseChunk("trace-pre", "Never.", seq=0, is_final=True))
+        await dispatcher.wait_idle()
+        assert store.get("trace-pre:0") is None
+
+    asyncio.run(_run())
+
+
+def test_grpc_transcribe_skips_cancelled_trace_before_and_during_stt():
+    async def _run():
+        store = AudioStore(max_items=4)
+        published: list[tuple[str, str, str, float]] = []
+        cancelled: set[str] = {"trace-pre-cancelled"}
+        stt_calls: list[int] = []
+
+        class _SlowSTT:
+            def transcribe(self, pcm_bytes: bytes, sample_rate: int = 16000):
+                stt_calls.append(len(pcm_bytes))
+                time.sleep(0.04)
+                return "should be dropped", "en", 200.0
+
+        async def publish_text(trace_id: str, text: str, language: str, duration_ms: float) -> None:
+            published.append((trace_id, text, language, duration_ms))
+
+        servicer = AudioPipelineServicer(
+            _SlowSTT(),
+            store,
+            publish_text,
+            logging.getLogger("test-cancel-stt"),
+            is_cancelled=lambda tid: tid in cancelled,
+        )
+
+        async def chunk_iter(tid: str):
+            yield audio_pb2.AudioChunk(
+                trace_id=tid,
+                pcm_data=b"\x01\x00" * 1600,
+                sample_rate=16000,
+                is_final=True,
+            )
+
+        # Case 1: already cancelled before Whisper runs -> skips STT entirely.
+        resp1 = await servicer.TranscribeStream(chunk_iter("trace-pre-cancelled"), _DummyContext())
+        assert resp1.text == ""
+        assert stt_calls == []
+        assert published == []
+
+        # Case 2: cancelled while Whisper is executing -> drops transcript before publish_text.
+        task = asyncio.create_task(
+            servicer.TranscribeStream(chunk_iter("trace-mid-cancelled"), _DummyContext())
+        )
+        await asyncio.sleep(0.01)
+        cancelled.add("trace-mid-cancelled")
+        resp2 = await task
+        assert resp2.text == ""
+        assert len(stt_calls) == 1
+        assert published == []
 
     asyncio.run(_run())

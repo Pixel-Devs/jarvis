@@ -34,3 +34,12 @@ class AudioStore:
             if clip is not None:
                 self._items.move_to_end(audio_id)
             return clip
+
+    def delete_by_trace(self, trace_id: str) -> int:
+        if not trace_id:
+            return 0
+        with self._lock:
+            keys = [k for k, clip in self._items.items() if clip.trace_id == trace_id]
+            for k in keys:
+                del self._items[k]
+            return len(keys)

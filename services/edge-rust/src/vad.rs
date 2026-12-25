@@ -1,11 +1,39 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
 pub const VAD_FRAME_SAMPLES: usize = 512;
 pub const VAD_FRAME_MS: u64 = 32;
+pub const SILERO_V5_CONTEXT_SAMPLES: usize = 64;
 pub const DEFAULT_SILERO_MODEL_PATH: &str = ".cache/jarvis/models/silero_vad.onnx";
+
+static SHARED_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+/// Initializes and caches the process-wide `ort::Environment` once.
+/// `ort` 2.0 enforces a single environment per process, so VAD, Wake Word, and
+/// repeated hands-free toggles must share this instance.
+pub fn shared_ort_env() -> Result<&'static Environment, String> {
+    SHARED_ORT_ENV
+        .get_or_init(|| {
+            let dylib_path = std::env::var("ORT_DYLIB_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "libonnxruntime.so".to_string());
+
+            ort::init_from(&dylib_path)
+                .map_err(|e| {
+                    format!("failed to load onnxruntime dynamic library ({dylib_path}): {e}")
+                })?
+                .with_name("jarvis-edge")
+                .build()
+                .map_err(|e| format!("failed to initialize ort environment: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 pub trait VadEngine: Send {
     fn is_speech(&mut self, frame_16k: &[f32]) -> bool;
@@ -88,15 +116,23 @@ impl VadEngine for EnergyVad {
 }
 
 enum SileroSchema {
-    V5 { state: Vec<f32> },
-    V4 { h: Vec<f32>, c: Vec<f32> },
+    V5 {
+        state: Vec<f32>,
+        context: Vec<f32>,
+    },
+    V4 {
+        h: Vec<f32>,
+        c: Vec<f32>,
+    },
 }
 
 pub struct OrtSileroVad {
     session: Session,
     threshold: f32,
+    sr_is_scalar: bool,
     schema: SileroSchema,
     fallback: EnergyVad,
+    logged_runtime_err: bool,
 }
 
 impl OrtSileroVad {
@@ -108,32 +144,40 @@ impl OrtSileroVad {
             ));
         }
 
-        let dylib_path = std::env::var("ORT_DYLIB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "libonnxruntime.so".to_string());
+        let env = shared_ort_env()?;
 
-        let env = ort::init_from(&dylib_path)
-            .map_err(|e| format!("failed to load onnxruntime dynamic library ({dylib_path}): {e}"))?
-            .with_name("jarvis-vad")
-            .build()
-            .map_err(|e| format!("failed to initialize ort environment: {e}"))?;
-
-        let session = Session::builder(&env)
+        let session = Session::builder(env)
             .map_err(|e| format!("ort session builder failed: {e}"))?
             .commit_from_file(model_path)
             .map_err(|e| format!("failed to load {}: {e}", model_path.display()))?;
 
-        let has_state = session.inputs().iter().any(|o| o.name() == "state");
-        let schema = if has_state {
+        let has_input = |name: &str| session.inputs().iter().any(|o| o.name() == name);
+        if !has_input("input") || !has_input("sr") {
+            return Err("silero vad model missing required 'input' or 'sr' tensor".to_string());
+        }
+
+        let sr_is_scalar = session
+            .inputs()
+            .iter()
+            .find(|o| o.name() == "sr")
+            .and_then(|o| o.dtype().tensor_shape())
+            .map(|shape| shape.is_empty())
+            .unwrap_or(true);
+
+        let schema = if has_input("state") {
             SileroSchema::V5 {
                 state: vec![0.0; 2 * 128],
+                context: vec![0.0; SILERO_V5_CONTEXT_SAMPLES],
             }
-        } else {
+        } else if has_input("h") && has_input("c") {
             SileroSchema::V4 {
                 h: vec![0.0; 2 * 64],
                 c: vec![0.0; 2 * 64],
             }
+        } else {
+            return Err(
+                "silero vad model matches neither v5 ('state') nor v4 ('h','c') schema".to_string(),
+            );
         };
 
         let threshold = std::env::var("SILERO_VAD_THRESHOLD")
@@ -142,12 +186,21 @@ impl OrtSileroVad {
             .filter(|&v| v > 0.0 && v < 1.0)
             .unwrap_or(0.5);
 
-        Ok(Self {
+        let mut vad = Self {
             session,
             threshold,
+            sr_is_scalar,
             schema,
             fallback: EnergyVad::from_env(),
-        })
+            logged_runtime_err: false,
+        };
+
+        // Fail fast on incompatible tensor shapes/ranks instead of silently degrading later.
+        vad.run_silero(&[0.0f32; VAD_FRAME_SAMPLES])
+            .map_err(|e| format!("silero vad startup probe failed: {e}"))?;
+        vad.reset();
+
+        Ok(vad)
     }
 
     fn run_silero(&mut self, frame_16k: &[f32]) -> Result<bool, String> {
@@ -159,13 +212,26 @@ impl OrtSileroVad {
             padded.resize(VAD_FRAME_SAMPLES, 0.0);
         }
 
-        let input_tensor = Tensor::from_array((vec![1usize, VAD_FRAME_SAMPLES], padded))
-            .map_err(|e| format!("ort input tensor: {e}"))?;
-        let sr_tensor = Tensor::from_array((vec![1usize], vec![16_000i64]))
-            .map_err(|e| format!("ort sr tensor: {e}"))?;
+        let sr_tensor = if self.sr_is_scalar {
+            Tensor::from_array((Vec::<usize>::new(), vec![16_000i64]))
+        } else {
+            Tensor::from_array((vec![1usize], vec![16_000i64]))
+        }
+        .map_err(|e| format!("ort sr tensor: {e}"))?;
 
         match &mut self.schema {
-            SileroSchema::V5 { state } => {
+            SileroSchema::V5 { state, context } => {
+                let mut with_ctx =
+                    Vec::with_capacity(SILERO_V5_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES);
+                with_ctx.extend_from_slice(context);
+                with_ctx.extend_from_slice(&padded);
+                context.copy_from_slice(&padded[VAD_FRAME_SAMPLES - SILERO_V5_CONTEXT_SAMPLES..]);
+
+                let input_tensor = Tensor::from_array((
+                    vec![1usize, SILERO_V5_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES],
+                    with_ctx,
+                ))
+                .map_err(|e| format!("ort input tensor: {e}"))?;
                 let state_tensor = Tensor::from_array((vec![2usize, 1, 128], state.clone()))
                     .map_err(|e| format!("ort state tensor: {e}"))?;
                 let outputs = self
@@ -192,6 +258,8 @@ impl OrtSileroVad {
                 Ok(prob >= self.threshold)
             }
             SileroSchema::V4 { h, c } => {
+                let input_tensor = Tensor::from_array((vec![1usize, VAD_FRAME_SAMPLES], padded))
+                    .map_err(|e| format!("ort input tensor: {e}"))?;
                 let h_tensor = Tensor::from_array((vec![2usize, 1, 64], h.clone()))
                     .map_err(|e| format!("ort h tensor: {e}"))?;
                 let c_tensor = Tensor::from_array((vec![2usize, 1, 64], c.clone()))
@@ -233,13 +301,22 @@ impl VadEngine for OrtSileroVad {
     fn is_speech(&mut self, frame_16k: &[f32]) -> bool {
         match self.run_silero(frame_16k) {
             Ok(speech) => speech,
-            Err(_) => self.fallback.is_speech(frame_16k),
+            Err(err) => {
+                if !self.logged_runtime_err {
+                    self.logged_runtime_err = true;
+                    eprintln!("[vad] silero runtime error, using EnergyVad fallback: {err}");
+                }
+                self.fallback.is_speech(frame_16k)
+            }
         }
     }
 
     fn reset(&mut self) {
         match &mut self.schema {
-            SileroSchema::V5 { state } => state.fill(0.0),
+            SileroSchema::V5 { state, context } => {
+                state.fill(0.0);
+                context.fill(0.0);
+            }
             SileroSchema::V4 { h, c } => {
                 h.fill(0.0);
                 c.fill(0.0);

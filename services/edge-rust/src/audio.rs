@@ -42,17 +42,18 @@ pub fn resample_to_16k_mono_i16(samples: &[f32], channels: usize, in_rate: u32) 
 }
 
 /// Generates an in-memory ~120ms dual-tone chime (880Hz -> 1175Hz) at 16kHz LE PCM i16
-/// with smooth ~10ms fade-in/fade-out for immediate local wake acknowledgment.
+/// with continuous phase and smooth ~10ms fade-in/fade-out for immediate local wake acknowledgment.
 pub fn synthesize_wake_beep_pcm() -> Vec<u8> {
     let total_samples = (TARGET_SAMPLE_RATE as usize * 120) / 1000; // 1920 samples (120ms)
     let split = total_samples / 2;
     let fade_samples = (TARGET_SAMPLE_RATE as usize * 10) / 1000; // 10ms fade
     let mut pcm = Vec::with_capacity(total_samples);
+    let mut phase = 0.0f32;
 
     for i in 0..total_samples {
         let freq = if i < split { 880.0 } else { 1175.0 };
-        let t = i as f32 / TARGET_SAMPLE_RATE as f32;
-        let raw = (2.0 * PI * freq * t).sin() * 0.28;
+        let raw = phase.sin() * 0.28;
+        phase = (phase + 2.0 * PI * freq / TARGET_SAMPLE_RATE as f32) % (2.0 * PI);
 
         let env = if i < fade_samples {
             i as f32 / fade_samples as f32
@@ -65,6 +66,76 @@ pub fn synthesize_wake_beep_pcm() -> Vec<u8> {
     }
 
     pcm_i16_to_le_bytes(&pcm)
+}
+
+/// Stateful mono linear resampler carrying fractional phase across chunk boundaries
+/// so non-integer rate ratios (e.g. 44.1 kHz -> 16 kHz) never drop samples or click.
+pub struct StatefulResampler {
+    in_rate: u32,
+    out_rate: u32,
+    step: f64,
+    phase: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StatefulResampler {
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        let in_r = in_rate.max(1);
+        let out_r = out_rate.max(1);
+        Self {
+            in_rate: in_r,
+            out_rate: out_r,
+            step: in_r as f64 / out_r as f64,
+            phase: 0.0,
+            prev_sample: None,
+        }
+    }
+
+    pub fn process_interleaved(&mut self, samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let ch = channels.max(1);
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return;
+        }
+
+        let mut mono = Vec::with_capacity(frames);
+        for frame in samples.chunks_exact(ch) {
+            let sum: f32 = frame.iter().copied().sum();
+            mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+        }
+
+        if self.in_rate == self.out_rate {
+            out.extend_from_slice(&mono);
+            return;
+        }
+
+        // Virtual stream indices:
+        //   -1 => prev_sample (if present)
+        //   0..frames => mono[idx]
+        let n = mono.len() as f64;
+        while self.phase < n - 1.0 {
+            let idx = self.phase.floor() as isize;
+            let frac = (self.phase - idx as f64) as f32;
+            let s0 = if idx < 0 {
+                self.prev_sample.unwrap_or(mono[0])
+            } else {
+                mono[idx as usize]
+            };
+            let s1 = mono[(idx + 1) as usize];
+            out.push(s0 + (s1 - s0) * frac);
+            self.phase += self.step;
+        }
+
+        self.prev_sample = mono.last().copied();
+        self.phase -= n;
+    }
+}
+
+enum RawAudioChunk {
+    F32(Vec<f32>),
+    I16(Vec<i16>),
+    U16(Vec<u16>),
+    I32(Vec<i32>),
 }
 
 pub fn play_wake_beep_async(playback_enabled: bool) {
@@ -96,59 +167,93 @@ impl ContinuousInputStream {
         let config: StreamConfig = supported.into();
         let channels = config.channels.max(1) as usize;
         let sample_rate = config.sample_rate.0.max(1);
-        let pending_16k = Arc::new(Mutex::new(Vec::<f32>::new()));
 
-        let push_samples = {
-            let pending = Arc::clone(&pending_16k);
-            let tx = frame_tx;
-            move |mono_chunk: &[f32]| {
-                let resampled = resample_to_16k_mono_f32(mono_chunk, channels, sample_rate);
-                if resampled.is_empty() {
-                    return;
+        // Decouple real-time CPAL audio callback from resampling & framing via a bounded channel.
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<RawAudioChunk>(64);
+        std::thread::spawn(move || {
+            let mut resampler = StatefulResampler::new(sample_rate, TARGET_SAMPLE_RATE);
+            let mut pending: Vec<f32> = Vec::with_capacity(VAD_FRAME_SAMPLES * 4);
+            let mut scratch: Vec<f32> = Vec::new();
+
+            while let Ok(chunk) = raw_rx.recv() {
+                if frame_tx.is_closed() {
+                    break;
                 }
-                if let Ok(mut buf) = pending.lock() {
-                    buf.extend_from_slice(&resampled);
-                    while buf.len() >= VAD_FRAME_SAMPLES {
-                        let frame: Vec<f32> = buf.drain(..VAD_FRAME_SAMPLES).collect();
-                        let _ = tx.try_send(frame);
+                match chunk {
+                    RawAudioChunk::F32(v) => {
+                        resampler.process_interleaved(&v, channels, &mut pending);
+                    }
+                    RawAudioChunk::I16(v) => {
+                        scratch.clear();
+                        scratch.extend(v.iter().map(|&s| s as f32 / i16::MAX as f32));
+                        resampler.process_interleaved(&scratch, channels, &mut pending);
+                    }
+                    RawAudioChunk::U16(v) => {
+                        scratch.clear();
+                        scratch.extend(v.iter().map(|&s| (s as f32 - 32768.0) / 32768.0));
+                        resampler.process_interleaved(&scratch, channels, &mut pending);
+                    }
+                    RawAudioChunk::I32(v) => {
+                        scratch.clear();
+                        scratch.extend(v.iter().map(|&s| s as f32 / i32::MAX as f32));
+                        resampler.process_interleaved(&scratch, channels, &mut pending);
+                    }
+                }
+
+                while pending.len() >= VAD_FRAME_SAMPLES {
+                    let frame: Vec<f32> = pending.drain(..VAD_FRAME_SAMPLES).collect();
+                    match frame_tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                     }
                 }
             }
-        };
+        });
 
-        let err_fn = |err| eprintln!("continuous audio input error: {err}");
+        let err_fn = |_err| {
+            // Avoid writing raw stderr into ratatui's alternate screen.
+        };
         let stream = match sample_format {
             SampleFormat::F32 => {
-                let cb = push_samples;
+                let tx = raw_tx;
                 device.build_input_stream(
                     &config,
-                    move |data: &[f32], _| cb(data),
+                    move |data: &[f32], _| {
+                        let _ = tx.try_send(RawAudioChunk::F32(data.to_vec()));
+                    },
                     err_fn,
                     None,
                 )
             }
             SampleFormat::I16 => {
-                let cb = push_samples;
+                let tx = raw_tx;
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let f: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                        cb(&f);
+                        let _ = tx.try_send(RawAudioChunk::I16(data.to_vec()));
                     },
                     err_fn,
                     None,
                 )
             }
             SampleFormat::U16 => {
-                let cb = push_samples;
+                let tx = raw_tx;
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
-                        let f: Vec<f32> = data
-                            .iter()
-                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                            .collect();
-                        cb(&f);
+                        let _ = tx.try_send(RawAudioChunk::U16(data.to_vec()));
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I32 => {
+                let tx = raw_tx;
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _| {
+                        let _ = tx.try_send(RawAudioChunk::I32(data.to_vec()));
                     },
                     err_fn,
                     None,
@@ -207,7 +312,7 @@ impl RecordingSession {
         let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
         let buf_clone = Arc::clone(&buffer);
 
-        let err_fn = |err| eprintln!("audio input stream error: {err}");
+        let err_fn = |_err| {};
         let stream = match sample_format {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
@@ -312,7 +417,7 @@ pub fn play_pcm_i16(
 
     let queue = Arc::new(Mutex::new(interleaved));
     let queue_clone = Arc::clone(&queue);
-    let err_fn = |err| eprintln!("audio output stream error: {err}");
+    let err_fn = |_err| {};
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
@@ -417,5 +522,34 @@ mod tests {
 
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(peak > 2000 && peak < 15000, "unexpected beep peak: {peak}");
+
+        // Verify no abrupt click/discontinuity at the mid-chime frequency switch (i = 960).
+        let step_at_switch = (samples[960] as i32 - samples[959] as i32).abs();
+        assert!(
+            step_at_switch < 5000,
+            "unexpected phase click at chime switch: {step_at_switch}"
+        );
+    }
+
+    #[test]
+    fn stateful_resampler_preserves_sample_count_across_44100_chunks() {
+        let mut r = StatefulResampler::new(44_100, 16_000);
+        let mut out = Vec::new();
+        // Feed 1 second of 44.1kHz mono audio in 512-sample chunks (86 chunks + remainder).
+        let chunk = vec![0.25f32; 512];
+        let mut total_in = 0usize;
+        while total_in + 512 <= 44_100 {
+            r.process_interleaved(&chunk, 1, &mut out);
+            total_in += 512;
+        }
+        let rem = vec![0.25f32; 44_100 - total_in];
+        r.process_interleaved(&rem, 1, &mut out);
+
+        // Expect ~16000 samples (within ±2 samples for fractional tail).
+        assert!(
+            (15_998..=16_002).contains(&out.len()),
+            "expected ~16000 resampled frames, got {}",
+            out.len()
+        );
     }
 }

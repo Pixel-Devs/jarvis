@@ -125,7 +125,11 @@ func main() {
 	orch := agent.NewOrchestrator(gwClient, toolExec, guard, cfg.Model, logger).
 		WithConfirmer(confirmer)
 
-	var wg sync.WaitGroup
+	var (
+		wg           sync.WaitGroup
+		shutdownMu   sync.Mutex
+		shuttingDown bool
+	)
 	sem := make(chan struct{}, maxConcurrentRequests)
 	tracker := agent.NewTraceTracker()
 
@@ -173,14 +177,33 @@ func main() {
 			"priority", env.Priority,
 		)
 
+		shutdownMu.Lock()
+		if shuttingDown {
+			shutdownMu.Unlock()
+			return
+		}
 		wg.Add(1)
+		shutdownMu.Unlock()
+
+		// Register cancellation synchronously before entering the worker goroutine/semaphore
+		// so early or queued jarvis.agent.cancel events are never lost.
+		baseCtx, baseCancel := context.WithCancel(rootCtx)
+		unregister := tracker.Register(env.TraceID, baseCancel)
+
 		go func(e events.Envelope, text string) {
-			defer wg.Done()
+			defer func() {
+				unregister()
+				baseCancel()
+				wg.Done()
+			}()
 
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-rootCtx.Done():
+			case <-baseCtx.Done():
+				if errors.Is(baseCtx.Err(), context.Canceled) {
+					logger.Info("agent request cancelled while queued", "trace_id", e.TraceID)
+				}
 				return
 			}
 
@@ -188,12 +211,8 @@ func main() {
 			if reqTimeout > 10*time.Minute {
 				reqTimeout = 10 * time.Minute
 			}
-			reqCtx, cancel := context.WithTimeout(rootCtx, reqTimeout)
-			unregister := tracker.Register(e.TraceID, cancel)
-			defer func() {
-				unregister()
-				cancel()
-			}()
+			reqCtx, timeoutCancel := context.WithTimeout(baseCtx, reqTimeout)
+			defer timeoutCancel()
 
 			res, handleErr := orch.HandleTextStream(reqCtx, e.TraceID, text, func(seq int, sentence, chunkModel string, iterations int) {
 				if reqCtx.Err() != nil {
@@ -223,17 +242,18 @@ func main() {
 				TotalTokens:      res.Usage.TotalTokens,
 			}
 
+			if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(handleErr, context.Canceled) {
+				logger.Info("agent request cancelled cleanly",
+					"trace_id", e.TraceID,
+					"model", model,
+					"iterations", res.Iterations,
+					"chunks", res.NextSeq,
+				)
+				return
+			}
+
 			var outEnv events.Envelope
 			if handleErr != nil {
-				if errors.Is(handleErr, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
-					logger.Info("agent request cancelled cleanly",
-						"trace_id", e.TraceID,
-						"model", model,
-						"iterations", res.Iterations,
-						"chunks", res.NextSeq,
-					)
-					return
-				}
 				logger.Error("failed to process input text",
 					"trace_id", e.TraceID,
 					"model", model,
@@ -303,6 +323,10 @@ func main() {
 
 	<-rootCtx.Done()
 	logger.Info("shutting down core-go daemon")
+
+	shutdownMu.Lock()
+	shuttingDown = true
+	shutdownMu.Unlock()
 
 	if drainErr := nc.Drain(); drainErr != nil {
 		logger.Warn("nats drain error", "error", drainErr)

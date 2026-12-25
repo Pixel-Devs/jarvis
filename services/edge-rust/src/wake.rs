@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{TensorElementType, TensorRef};
 
 use crate::events::WakeEngineKind;
-use crate::vad::{compute_rms, resolve_model_path, VAD_FRAME_SAMPLES};
+use crate::vad::{compute_rms, resolve_model_path, shared_ort_env, VAD_FRAME_SAMPLES};
 
 pub trait WakeWordEngine: Send {
     fn detect(&mut self, frame_16k: &[f32]) -> Option<f32>;
@@ -89,27 +89,43 @@ impl OrtWakeWord {
             return Err(format!("wake model not found at {}", model_path.display()));
         }
 
-        let dylib_path = std::env::var("ORT_DYLIB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "libonnxruntime.so".to_string());
+        let env = shared_ort_env()?;
 
-        let env = ort::init_from(&dylib_path)
-            .map_err(|e| format!("failed to load onnxruntime dynamic library ({dylib_path}): {e}"))?
-            .with_name("jarvis-wake")
-            .build()
-            .map_err(|e| format!("failed to initialize ort environment: {e}"))?;
-
-        let session = Session::builder(&env)
+        let session = Session::builder(env)
             .map_err(|e| format!("ort session builder failed: {e}"))?
             .commit_from_file(model_path)
             .map_err(|e| format!("failed to load {}: {e}", model_path.display()))?;
 
-        let input_name = session
+        let first_input = session
             .inputs()
             .first()
-            .map(|o| o.name().to_string())
-            .unwrap_or_else(|| "input".to_string());
+            .ok_or_else(|| "wake model exposes no inputs".to_string())?;
+        let input_name = first_input.name().to_string();
+
+        if let Some(elem_type) = first_input.dtype().tensor_type() {
+            if elem_type != TensorElementType::Float32 {
+                return Err(format!(
+                    "wake model input '{input_name}' has unsupported dtype {elem_type:?} (expected Float32)"
+                ));
+            }
+        }
+
+        let window_samples = match first_input.dtype().tensor_shape() {
+            Some(shape) if shape.len() == 2 => {
+                if shape[1] > 0 {
+                    shape[1] as usize
+                } else {
+                    VAD_FRAME_SAMPLES * 25
+                }
+            }
+            Some(shape) => {
+                return Err(format!(
+                    "wake model input '{input_name}' has unsupported rank {} (expected [1, N] raw 16kHz PCM)",
+                    shape.len()
+                ));
+            }
+            None => VAD_FRAME_SAMPLES * 25,
+        };
 
         let keyword = std::env::var("WAKE_KEYWORD")
             .ok()
@@ -123,16 +139,43 @@ impl OrtWakeWord {
             .filter(|&v| v > 0.0 && v <= 1.0)
             .unwrap_or(0.5);
 
-        let window_samples = VAD_FRAME_SAMPLES * 25; // ~800ms sliding window
-
-        Ok(Self {
+        let mut wake = Self {
             session,
             keyword,
             threshold,
             input_name,
             window_samples,
             ring: Vec::with_capacity(window_samples),
-        })
+        };
+
+        // Run a 1-shot zero-input probe so incompatible models fail fast and trigger fallback.
+        let probe = vec![0.0f32; wake.window_samples];
+        wake.run_score(&probe)
+            .map_err(|e| format!("wake model startup probe failed: {e}"))?;
+        wake.reset();
+
+        Ok(wake)
+    }
+
+    fn run_score(&mut self, samples: &[f32]) -> Result<f32, String> {
+        let tensor = TensorRef::from_array_view((vec![1usize, self.window_samples], samples))
+            .map_err(|e| format!("ort wake input tensor: {e}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs![self.input_name.as_str() => tensor])
+            .map_err(|e| format!("ort wake run failed: {e}"))?;
+        if outputs.len() == 0 {
+            return Err("ort wake model produced no outputs".to_string());
+        }
+        let (_, scores) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("ort wake extract score failed: {e}"))?;
+        let score = scores.first().copied().unwrap_or(0.0);
+        if score.is_finite() {
+            Ok(score)
+        } else {
+            Ok(0.0)
+        }
     }
 }
 
@@ -147,17 +190,11 @@ impl WakeWordEngine for OrtWakeWord {
             return None;
         }
 
-        let tensor =
-            Tensor::from_array((vec![1usize, self.window_samples], self.ring.clone())).ok()?;
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => tensor])
-            .ok()?;
-        if outputs.len() == 0 {
-            return None;
-        }
-        let (_, scores) = outputs[0].try_extract_tensor::<f32>().ok()?;
-        let score = scores.first().copied().unwrap_or(0.0);
+        let buf = std::mem::take(&mut self.ring);
+        let score_res = self.run_score(&buf);
+        self.ring = buf;
+
+        let score = score_res.ok()?;
         if score >= self.threshold {
             self.ring.clear();
             Some(score.clamp(0.0, 1.0))

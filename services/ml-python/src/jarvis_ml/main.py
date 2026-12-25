@@ -102,12 +102,15 @@ class TTSDispatcher:
         return True
 
     def cancel_trace(self, trace_id: str) -> bool:
+        trace_id = trace_id.strip()
         if not trace_id:
             return False
         self._cancelled_traces[trace_id] = time.monotonic()
         self._cancelled_traces.move_to_end(trace_id)
         while len(self._cancelled_traces) > self._max_cancelled:
             self._cancelled_traces.popitem(last=False)
+
+        evicted = self._audio_store.delete_by_trace(trace_id)
 
         drained = False
         queue = self._queues.get(trace_id)
@@ -124,7 +127,7 @@ class TTSDispatcher:
             queue.put_nowait(None)
 
         worker = self._workers.get(trace_id)
-        return drained or (worker is not None and not worker.done())
+        return drained or evicted > 0 or (worker is not None and not worker.done())
 
     async def enqueue(self, chunk: AgentResponseChunk) -> None:
         if self.is_cancelled(chunk.trace_id):
@@ -256,21 +259,31 @@ async def run() -> None:
         await dispatcher.enqueue(chunk)
 
     async def on_agent_cancel(msg) -> None:
-        parsed = parse_cancel_event(msg.data)
-        if parsed is None:
+        evt = parse_cancel_event(msg.data)
+        if evt is None:
+            logger.warning("ignored invalid agent.cancel envelope")
             return
-        target_trace_id, reason = parsed
-        dispatcher.cancel_trace(target_trace_id)
+        dispatcher.cancel_trace(evt.target_trace_id)
         logger.info(
             "cancelled tts trace",
-            extra={"trace_id": target_trace_id, "reason": reason},
+            extra={
+                "trace_id": evt.trace_id,
+                "target_trace_id": evt.target_trace_id,
+                "reason": evt.reason,
+            },
         )
 
     sub = await nc.subscribe(SUBJECT_AGENT_RESPONSE, cb=on_agent_response)
     cancel_sub = await nc.subscribe(SUBJECT_AGENT_CANCEL, cb=on_agent_cancel)
 
     server = grpc.aio.server()
-    servicer = AudioPipelineServicer(stt, audio_store, publish_text, logger)
+    servicer = AudioPipelineServicer(
+        stt,
+        audio_store,
+        publish_text,
+        logger,
+        is_cancelled=dispatcher.is_cancelled,
+    )
     audio_pb2_grpc.add_AudioPipelineServicer_to_server(servicer, server)
     server.add_insecure_port(cfg.grpc_bind)
     await server.start()

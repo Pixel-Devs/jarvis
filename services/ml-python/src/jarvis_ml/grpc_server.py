@@ -19,11 +19,13 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
         audio_store: AudioStore,
         publish_text: Callable[[str, str, str, float], Awaitable[None]],
         logger: logging.Logger,
+        is_cancelled: Callable[[str], bool] | None = None,
     ) -> None:
         self._stt = stt
         self._audio_store = audio_store
         self._publish_text = publish_text
         self._logger = logger
+        self._is_cancelled = is_cancelled
 
     async def TranscribeStream(self, request_iterator, context):
         trace_id = ""
@@ -32,7 +34,7 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
 
         async for chunk in request_iterator:
             if chunk.trace_id and not trace_id:
-                trace_id = chunk.trace_id
+                trace_id = chunk.trace_id.strip()
             if chunk.sample_rate > 0:
                 sample_rate = chunk.sample_rate
             if chunk.pcm_data:
@@ -40,6 +42,15 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
 
         if not trace_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "trace_id is required")
+
+        if self._is_cancelled and self._is_cancelled(trace_id):
+            self._logger.info("skipped stt for cancelled trace", extra={"trace_id": trace_id})
+            return audio_pb2.TranscriptResponse(
+                trace_id=trace_id,
+                text="",
+                language="",
+                duration_ms=0.0,
+            )
 
         text, language, duration_ms = await asyncio.to_thread(
             self._stt.transcribe, bytes(pcm_buffer), sample_rate
@@ -53,6 +64,18 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
                 "chars": len(text),
             },
         )
+
+        if self._is_cancelled and self._is_cancelled(trace_id):
+            self._logger.info(
+                "dropped stt transcript for cancelled trace",
+                extra={"trace_id": trace_id},
+            )
+            return audio_pb2.TranscriptResponse(
+                trace_id=trace_id,
+                text="",
+                language=language,
+                duration_ms=float(duration_ms),
+            )
 
         if text:
             await self._publish_text(trace_id, text, language, duration_ms)
@@ -70,6 +93,13 @@ class AudioPipelineServicer(audio_pb2_grpc.AudioPipelineServicer):
             await context.abort(
                 grpc.StatusCode.NOT_FOUND,
                 f"audio clip {request.audio_id!r} not found",
+            )
+            return
+
+        if self._is_cancelled and self._is_cancelled(clip.trace_id):
+            await context.abort(
+                grpc.StatusCode.CANCELLED,
+                f"audio trace {clip.trace_id!r} was cancelled",
             )
             return
 

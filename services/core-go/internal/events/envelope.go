@@ -53,10 +53,12 @@ func DecodeAndValidate(data []byte) (Envelope, error) {
 		return Envelope{}, errors.New("unexpected trailing data after JSON envelope")
 	}
 
-	if strings.TrimSpace(env.TraceID) == "" {
+	env.TraceID = strings.TrimSpace(env.TraceID)
+	if env.TraceID == "" {
 		return Envelope{}, errors.New("trace_id is required")
 	}
-	if strings.TrimSpace(env.Source) == "" {
+	env.Source = strings.TrimSpace(env.Source)
+	if env.Source == "" {
 		return Envelope{}, errors.New("source is required")
 	}
 	if !isValidTimestamp(env.Timestamp) {

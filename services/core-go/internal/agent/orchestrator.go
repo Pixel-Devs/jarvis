@@ -116,7 +116,13 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 		if onSentence != nil && canStream {
 			splitter = NewSentenceSplitter()
 			resp, err = streamClient.ChatStream(ctx, traceID, req, func(delta string) error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				for _, sentence := range splitter.Push(delta) {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
 					onSentence(seq, sentence, lastModel, breaker.Count())
 					seq++
 				}
@@ -128,6 +134,9 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 
 		if err != nil {
 			return Result{Model: lastModel, NextSeq: seq, Iterations: breaker.Count(), Usage: totalUsage}, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Result{Model: lastModel, NextSeq: seq, Iterations: breaker.Count(), Usage: totalUsage}, ctxErr
 		}
 
 		totalUsage.PromptTokens += resp.Usage.PromptTokens
@@ -196,6 +205,10 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			}
 		}
 
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+		}
+
 		outputs := make([]string, len(planned))
 		var roWG sync.WaitGroup
 
@@ -220,6 +233,10 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 		for i, item := range planned {
 			if !item.needsConfirm {
 				continue
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				roWG.Wait()
+				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
 			}
 			tc := item.tc
 			dec, confErr := o.confirmer.RequestApproval(ctx, ConfirmRequest{
@@ -249,6 +266,11 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 				continue
 			}
 
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				roWG.Wait()
+				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+			}
+
 			o.logger.Info("executing gated mcp tool",
 				"trace_id", traceID,
 				"confirm_id", dec.ConfirmID,
@@ -259,6 +281,10 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			)
 			out, execErr := o.tools.Execute(ctx, traceID, tc.Function.Name, tc.Function.Arguments)
 			if execErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					roWG.Wait()
+					return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+				}
 				out = fmt.Sprintf("tool error: %v", execErr)
 			}
 			outputs[i] = out

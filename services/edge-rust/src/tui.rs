@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
+use crossterm::cursor::Show as ShowCursor;
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -39,7 +40,6 @@ const MAX_CANCELLED_TRACES: usize = 32;
 enum ActivityState {
     Idle,
     Listening,
-    Wake,
     Recording,
     Thinking,
     Streaming,
@@ -52,7 +52,6 @@ impl ActivityState {
         match self {
             ActivityState::Idle => "[idle]",
             ActivityState::Listening => "[listening]",
-            ActivityState::Wake => "[wake]",
             ActivityState::Recording => "[recording]",
             ActivityState::Thinking => "[thinking]",
             ActivityState::Streaming => "[streaming]",
@@ -65,7 +64,6 @@ impl ActivityState {
         match self {
             ActivityState::Idle => Color::DarkGray,
             ActivityState::Listening => Color::Blue,
-            ActivityState::Wake => Color::LightYellow,
             ActivityState::Recording => Color::Red,
             ActivityState::Thinking => Color::Yellow,
             ActivityState::Streaming => Color::Cyan,
@@ -193,7 +191,12 @@ impl TuiApp {
     }
 
     fn mark_cancelled(&mut self, trace_id: String) {
-        if trace_id.is_empty() || self.is_cancelled(&trace_id) {
+        if trace_id.is_empty() {
+            return;
+        }
+        self.pending_confirms
+            .retain(|(req, _)| req.trace_id != trace_id);
+        if self.is_cancelled(&trace_id) {
             return;
         }
         if self.cancelled_traces.len() >= MAX_CANCELLED_TRACES {
@@ -239,15 +242,32 @@ impl TuiApp {
     fn push_user_message(&mut self, trace_id: String, text: String) {
         let mut chunks = BTreeMap::new();
         chunks.insert(0, text);
-        self.entries.push(ChatEntry {
-            trace_id,
+        let user_entry = ChatEntry {
+            trace_id: trace_id.clone(),
             role: "you",
             model: None,
             chunks,
             error: None,
             is_final: true,
-        });
+        };
+        let agent_key = format!("agent:{trace_id}");
+        if let Some(&agent_idx) = self.trace_to_idx.get(&agent_key) {
+            // Fast response arrived before STT returned: insert user prompt right before it
+            // and shift tracked indices so chat order stays chronological.
+            self.entries.insert(agent_idx, user_entry);
+            for idx in self.trace_to_idx.values_mut() {
+                if *idx >= agent_idx {
+                    *idx += 1;
+                }
+            }
+        } else {
+            self.entries.push(user_entry);
+        }
         self.auto_scroll = true;
+    }
+
+    fn has_agent_reply(&self, trace_id: &str) -> bool {
+        self.trace_to_idx.contains_key(&format!("agent:{trace_id}"))
     }
 
     fn apply_agent_chunk(
@@ -358,7 +378,7 @@ pub async fn run_tui(
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, ShowCursor);
         default_hook(info);
     }));
 
@@ -382,6 +402,9 @@ pub async fn run_tui(
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(128);
     let mut handsfree_proc: Option<HandsFreeProcessor> = None;
     let mut render_tick = tokio::time::interval(Duration::from_millis(100));
+    let mut resp_open = true;
+    let mut confirm_open = true;
+    let mut state_open = true;
 
     loop {
         let speaking = audio_player.is_speaking();
@@ -402,7 +425,7 @@ pub async fn run_tui(
                             break;
                         }
                         if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            toggle_ptt(&client, &mut app, &mut handsfree_proc, &grpc_url, &audio_player, &internal_tx).await;
+                            toggle_ptt(&client, &mut app, &mut handsfree_proc, &mut frame_rx, &grpc_url, &audio_player, &internal_tx).await;
                             continue;
                         }
                         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -410,7 +433,7 @@ pub async fn run_tui(
                             continue;
                         }
                         if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx);
+                            toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx, &mut frame_rx, playback_enabled);
                             continue;
                         }
                         if !app.pending_confirms.is_empty() && app.input.is_empty() && key.modifiers == KeyModifiers::NONE {
@@ -462,11 +485,11 @@ pub async fn run_tui(
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/handsfree" | "/hf") {
-                                    toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx);
+                                    toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx, &mut frame_rx, playback_enabled);
                                     continue;
                                 }
                                 if matches!(text.as_str(), "/ptt" | "/v") {
-                                    toggle_ptt(&client, &mut app, &mut handsfree_proc, &grpc_url, &audio_player, &internal_tx).await;
+                                    toggle_ptt(&client, &mut app, &mut handsfree_proc, &mut frame_rx, &grpc_url, &audio_player, &internal_tx).await;
                                     continue;
                                 }
                                 if text == "/approve" {
@@ -503,64 +526,83 @@ pub async fn run_tui(
                     None => break,
                 }
             }
-            maybe_confirm = confirm_sub.next() => {
-                if let Some(msg) = maybe_confirm {
-                    if let Ok(req) = parse_agent_confirm(&msg.payload) {
-                        app.status_note = Some(format!(
-                            "Approval requested for {} ({})",
-                            req.tool, req.access
-                        ));
-                        app.pending_confirms.push_back((req, Instant::now()));
+            maybe_confirm = confirm_sub.next(), if confirm_open => {
+                match maybe_confirm {
+                    Some(msg) => {
+                        if let Ok(req) = parse_agent_confirm(&msg.payload) {
+                            if app.is_cancelled(&req.trace_id) {
+                                continue;
+                            }
+                            app.status_note = Some(format!(
+                                "Approval requested for {} ({})",
+                                req.tool, req.access
+                            ));
+                            app.pending_confirms.push_back((req, Instant::now()));
+                        }
+                    }
+                    None => {
+                        confirm_open = false;
                     }
                 }
             }
-            maybe_resp = resp_sub.next() => {
-                if let Some(msg) = maybe_resp {
-                    if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
-                        if app.is_cancelled(&env.trace_id) {
-                            continue;
+            maybe_resp = resp_sub.next(), if resp_open => {
+                match maybe_resp {
+                    Some(msg) => {
+                        if let Ok((env, reply)) = parse_agent_response(&msg.payload) {
+                            if app.is_cancelled(&env.trace_id) {
+                                continue;
+                            }
+                            if reply.is_final {
+                                let expected_audio_count =
+                                    if reply.text.trim().is_empty() || reply.error.is_some() {
+                                        reply.seq
+                                    } else {
+                                        reply.seq + 1
+                                    };
+                                audio_player
+                                    .mark_final_seq(env.trace_id.clone(), expected_audio_count);
+                            }
+                            app.apply_agent_chunk(
+                                env.trace_id,
+                                reply.seq,
+                                reply.text,
+                                reply.model,
+                                reply.error,
+                                reply.is_final,
+                            );
                         }
-                        if reply.is_final {
-                            let expected_audio_count =
-                                if reply.text.trim().is_empty() || reply.error.is_some() {
-                                    reply.seq
-                                } else {
-                                    reply.seq + 1
-                                };
-                            audio_player
-                                .mark_final_seq(env.trace_id.clone(), expected_audio_count);
-                        }
-                        app.apply_agent_chunk(
-                            env.trace_id,
-                            reply.seq,
-                            reply.text,
-                            reply.model,
-                            reply.error,
-                            reply.is_final,
-                        );
+                    }
+                    None => {
+                        resp_open = false;
+                        app.status_note = Some("NATS response stream closed".to_string());
                     }
                 }
             }
-            maybe_state = state_sub.next() => {
-                if let Some(msg) = maybe_state {
-                    if let Ok(st) = parse_sys_state(msg.subject.as_str(), &msg.payload) {
-                        if let Some(m) = &st.model {
-                            if st.service == "core-go" && !m.is_empty() {
-                                app.active_model = m.clone();
+            maybe_state = state_sub.next(), if state_open => {
+                match maybe_state {
+                    Some(msg) => {
+                        if let Ok(st) = parse_sys_state(msg.subject.as_str(), &msg.payload) {
+                            if let Some(m) = &st.model {
+                                if st.service == "core-go" && !m.is_empty() {
+                                    app.active_model = m.clone();
+                                }
                             }
-                        }
-                        if let Some(mode) = &st.mode {
-                            if st.service == "core-go" && !mode.is_empty() {
-                                app.active_mode = mode.clone();
+                            if let Some(mode) = &st.mode {
+                                if st.service == "core-go" && !mode.is_empty() {
+                                    app.active_mode = mode.clone();
+                                }
                             }
+                            app.services.insert(
+                                st.service,
+                                ServiceStatus {
+                                    status: st.status,
+                                    last_seen: Instant::now(),
+                                },
+                            );
                         }
-                        app.services.insert(
-                            st.service,
-                            ServiceStatus {
-                                status: st.status,
-                                last_seen: Instant::now(),
-                            },
-                        );
+                    }
+                    None => {
+                        state_open = false;
                     }
                 }
             }
@@ -581,8 +623,11 @@ pub async fn run_tui(
                     }
                     match result {
                         Ok(transcript) => {
+                            let already_replied = app.has_agent_reply(&trace_id);
                             app.push_user_message(trace_id, format!("[stt] {transcript}"));
-                            app.activity = ActivityState::Thinking;
+                            if !already_replied {
+                                app.activity = ActivityState::Thinking;
+                            }
                             app.status_note = None;
                         }
                         Err(err) => {
@@ -604,28 +649,36 @@ pub async fn run_tui(
             }
             maybe_frame = frame_rx.recv(), if app.handsfree_enabled => {
                 if let Some(frame) = maybe_frame {
+                    // Pause hands-free triggers while an Approval Gate modal awaits human input.
+                    if !app.pending_confirms.is_empty() {
+                        continue;
+                    }
                     if let Some(proc) = handsfree_proc.as_mut() {
-                        let actions = proc.process_frame(&frame, speaking);
+                        let speaking_now = audio_player.is_speaking();
+                        let actions = proc.process_frame(&frame, speaking_now);
                         for action in actions {
                             match action {
                                 HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
-                                    play_wake_beep_async(playback_enabled);
                                     if let Some(prev) = app.active_trace_id.take() {
                                         app.mark_cancelled(prev.clone());
                                         let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
                                     }
                                     audio_player.stop();
+                                    play_wake_beep_async(playback_enabled);
                                     app.active_trace_id = Some(trace_id.clone());
-                                    app.activity = ActivityState::Wake;
+                                    app.activity = ActivityState::Recording;
                                     app.status_note = Some(format!("Wake detected ({keyword})"));
                                     if let Err(err) = publish_audio_wake(&client, &trace_id, &keyword, confidence, engine).await {
                                         app.status_note = Some(err);
                                     }
-                                    app.activity = ActivityState::Recording;
                                 }
                                 HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
+                                    let target = app
+                                        .active_trace_id
+                                        .take()
+                                        .or_else(|| audio_player.active_trace_id());
                                     audio_player.stop();
-                                    if let Some(target) = app.active_trace_id.take().or_else(|| audio_player.active_trace_id()) {
+                                    if let Some(target) = target {
                                         app.mark_cancelled(target.clone());
                                         if let Err(err) = publish_agent_cancel(&client, &target, reason).await {
                                             app.status_note = Some(err);
@@ -752,22 +805,33 @@ async fn stop_active_audio_and_cancel(
     app.status_note = Some("Audio & active trace stopped".to_string());
 }
 
-fn disable_handsfree(app: &mut TuiApp, handsfree_proc: &mut Option<HandsFreeProcessor>) {
+fn disable_handsfree(
+    app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
+    frame_rx: &mut mpsc::Receiver<Vec<f32>>,
+) {
     app.handsfree_enabled = false;
     app.handsfree_stream = None;
     app.vad_engine_name = "off".to_string();
+    if app.activity == ActivityState::Recording && app.recording.is_none() {
+        app.active_trace_id = None;
+    }
     if let Some(proc) = handsfree_proc.as_mut() {
         proc.reset();
     }
+    // Drain stale buffered frames so re-enabling hands-free starts with fresh mic audio.
+    while frame_rx.try_recv().is_ok() {}
 }
 
 fn toggle_handsfree(
     app: &mut TuiApp,
     handsfree_proc: &mut Option<HandsFreeProcessor>,
     frame_tx: &mpsc::Sender<Vec<f32>>,
+    frame_rx: &mut mpsc::Receiver<Vec<f32>>,
+    playback_enabled: bool,
 ) {
     if app.handsfree_enabled {
-        disable_handsfree(app, handsfree_proc);
+        disable_handsfree(app, handsfree_proc, frame_rx);
         app.activity = ActivityState::Idle;
         app.status_note = Some("Hands-free disabled".to_string());
         return;
@@ -778,11 +842,17 @@ fn toggle_handsfree(
         return;
     }
 
+    while frame_rx.try_recv().is_ok() {}
+
     match ContinuousInputStream::start(frame_tx.clone()) {
         Ok(stream) => {
             let (vad_engine, vad_warn) = create_vad_engine();
             let (wake_engine, wake_warn) = create_wake_engine();
-            let proc = HandsFreeProcessor::new(vad_engine, wake_engine, HandsFreeConfig::from_env());
+            let proc = HandsFreeProcessor::new(
+                vad_engine,
+                wake_engine,
+                HandsFreeConfig::from_env_with_playback(playback_enabled),
+            );
             app.vad_engine_name = proc.vad_engine_name().to_string();
             *handsfree_proc = Some(proc);
             app.handsfree_stream = Some(stream);
@@ -805,6 +875,10 @@ async fn submit_prompt(
     audio_player: &AudioPlayerHandle,
     text: &str,
 ) -> Result<(), String> {
+    if app.recording.is_some() {
+        app.status_note = Some("Stop PTT recording before sending a text prompt".to_string());
+        return Ok(());
+    }
     if let Some(prev) = app.active_trace_id.take() {
         app.mark_cancelled(prev.clone());
         let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
@@ -815,18 +889,30 @@ async fn submit_prompt(
 
     app.active_trace_id = Some(trace_id.clone());
     audio_player.activate_trace(trace_id.clone());
-    app.push_user_message(trace_id, text.to_string());
+    app.push_user_message(trace_id.clone(), text.to_string());
     app.activity = ActivityState::Thinking;
     app.status_note = None;
 
-    client
-        .publish(SUBJECT_INPUT_TEXT, payload.into())
-        .await
-        .map_err(|e| format!("publish failed: {e}"))?;
-    client
-        .flush()
-        .await
-        .map_err(|e| format!("flush failed: {e}"))?;
+    if let Err(e) = client.publish(SUBJECT_INPUT_TEXT, payload.into()).await {
+        app.active_trace_id = None;
+        audio_player.stop_if_trace(&trace_id);
+        app.activity = if app.handsfree_enabled {
+            ActivityState::Listening
+        } else {
+            ActivityState::Idle
+        };
+        return Err(format!("publish failed: {e}"));
+    }
+    if let Err(e) = client.flush().await {
+        app.active_trace_id = None;
+        audio_player.stop_if_trace(&trace_id);
+        app.activity = if app.handsfree_enabled {
+            ActivityState::Listening
+        } else {
+            ActivityState::Idle
+        };
+        return Err(format!("flush failed: {e}"));
+    }
     Ok(())
 }
 
@@ -834,6 +920,7 @@ async fn toggle_ptt(
     client: &async_nats::Client,
     app: &mut TuiApp,
     handsfree_proc: &mut Option<HandsFreeProcessor>,
+    frame_rx: &mut mpsc::Receiver<Vec<f32>>,
     grpc_url: &str,
     audio_player: &AudioPlayerHandle,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
@@ -875,7 +962,7 @@ async fn toggle_ptt(
     }
 
     if app.handsfree_enabled {
-        disable_handsfree(app, handsfree_proc);
+        disable_handsfree(app, handsfree_proc, frame_rx);
     }
     if let Some(prev) = app.active_trace_id.take() {
         app.mark_cancelled(prev.clone());
@@ -1127,5 +1214,41 @@ mod tests {
         );
         assert_eq!(app.entries.len(), 1);
         assert_eq!(app.activity, ActivityState::Recording);
+    }
+
+    #[test]
+    fn mark_cancelled_prunes_pending_confirms_and_fast_reply_preserves_order() {
+        let mut app = TuiApp::new();
+        app.pending_confirms.push_back((
+            ConfirmRequest {
+                trace_id: "trace-cancel".to_string(),
+                confirm_id: "c1".to_string(),
+                tool: "create_note".to_string(),
+                access: "write".to_string(),
+                arguments_pretty: "{}".to_string(),
+                timeout_sec: 30,
+                summary: "Create note".to_string(),
+            },
+            Instant::now(),
+        ));
+        app.mark_cancelled("trace-cancel".to_string());
+        assert!(app.pending_confirms.is_empty());
+
+        // Simulate fast agent reply arriving before SttDone.
+        app.active_trace_id = Some("trace-fast".to_string());
+        app.apply_agent_chunk(
+            "trace-fast".to_string(),
+            0,
+            "Fast answer.".to_string(),
+            Some("jarvis-fast".to_string()),
+            None,
+            true,
+        );
+        assert!(app.has_agent_reply("trace-fast"));
+        app.push_user_message("trace-fast".to_string(), "[stt] Quick question".to_string());
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries[0].role, "you");
+        assert_eq!(app.entries[1].role, "jarvis");
+        assert_eq!(app.trace_to_idx.get("agent:trace-fast"), Some(&1));
     }
 }

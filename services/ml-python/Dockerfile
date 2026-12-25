@@ -8,10 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
 WORKDIR /app
 
 COPY services/ml-python/pyproject.toml /app/pyproject.toml
+COPY services/ml-python/uv.lock /app/uv.lock
 COPY services/ml-python/src /app/src
 COPY contracts/proto/audio.proto /contracts/proto/audio.proto
 
-RUN uv sync --no-dev \
+RUN uv sync --frozen --no-dev \
     && mkdir -p /app/src/jarvis_ml/proto \
     && touch /app/src/jarvis_ml/proto/__init__.py \
     && /app/.venv/bin/python -m grpc_tools.protoc \

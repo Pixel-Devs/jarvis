@@ -227,7 +227,9 @@ func TestExtractCancel(t *testing.T) {
 	invalidCases := []map[string]any{
 		{"reason": "barge_in"},
 		{"target_trace_id": "   ", "reason": "barge_in"},
+		{"target_trace_id": 123, "reason": "barge_in"},
 		{"target_trace_id": "t1"},
+		{"target_trace_id": "t1", "reason": true},
 		{"target_trace_id": "t1", "reason": "timeout"},
 	}
 	for _, payload := range invalidCases {
