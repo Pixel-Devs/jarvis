@@ -41,6 +41,10 @@ func TestHost_StdioDocsRoundTrip(t *testing.T) {
 	if len(host.ListTools()) != 2 {
 		t.Fatalf("expected 2 tools, got %d", len(host.ListTools()))
 	}
+	names := host.ToolNames()
+	if len(names) != 2 || names[0] != "list_docs" || names[1] != "read_doc" {
+		t.Fatalf("expected sorted Host.ToolNames() [list_docs read_doc], got %v", names)
+	}
 	if got := host.Classify("read_doc"); got != agent.ToolReadOnly {
 		t.Fatalf("expected ToolReadOnly for read_doc, got %q", got)
 	}

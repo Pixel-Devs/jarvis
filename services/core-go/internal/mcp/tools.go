@@ -3,7 +3,9 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"sort"
+	"strings"
 )
 
 // ToolDefinition is a typed OpenAI-compatible tool schema whose field order is fixed
@@ -21,56 +23,90 @@ type FunctionDefinition struct {
 }
 
 // canonicalizeParameters encodes raw schema data as deterministic JSON where all object
-// keys and any "required" string arrays are sorted lexicographically.
-func canonicalizeParameters(raw any) json.RawMessage {
+// keys and schema-level "required" string arrays are sorted lexicographically.
+// Numbers are decoded with UseNumber() to preserve integers > 2^53.
+// Data-bearing keywords ("const", "default", "enum", "examples") and map-of-subschemas
+// keys ("properties", "patternProperties", "$defs", "definitions") are handled safely.
+func canonicalizeParameters(raw any) (json.RawMessage, error) {
 	if raw == nil {
-		return nil
+		return nil, nil
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("marshal tool parameters: %w", err)
 	}
 	trimmed := bytes.TrimSpace(encoded)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
+		return nil, nil
 	}
 
 	var generic any
-	if err := json.Unmarshal(trimmed, &generic); err != nil {
-		return json.RawMessage(trimmed)
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
+		return nil, fmt.Errorf("decode tool parameters: %w", err)
 	}
+	if _, isObj := generic.(map[string]any); !isObj {
+		return nil, fmt.Errorf("tool parameters schema must be a JSON object")
+	}
+
 	normalizeSchemaNode(generic)
 
 	normalized, err := json.Marshal(generic)
 	if err != nil {
-		return json.RawMessage(trimmed)
+		return nil, fmt.Errorf("re-encode canonical tool parameters: %w", err)
 	}
-	return json.RawMessage(normalized)
+	return json.RawMessage(normalized), nil
+}
+
+func isDataBearingKeyword(key string) bool {
+	switch key {
+	case "const", "default", "enum", "examples":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSubschemaMapKeyword(key string) bool {
+	switch key {
+	case "properties", "patternProperties", "$defs", "definitions":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeSchemaNode(node any) {
 	switch v := node.(type) {
 	case map[string]any:
 		for key, child := range v {
+			if isDataBearingKeyword(key) {
+				continue
+			}
+			if isSubschemaMapKeyword(key) {
+				if m, ok := child.(map[string]any); ok {
+					for _, sub := range m {
+						normalizeSchemaNode(sub)
+					}
+				}
+				continue
+			}
 			if key == "required" {
 				if arr, ok := child.([]any); ok {
-					allStrings := true
-					strs := make([]string, len(arr))
-					for i, item := range arr {
-						s, ok := item.(string)
-						if !ok {
-							allStrings = false
-							break
-						}
-						strs[i] = s
-					}
-					if allStrings {
-						sort.Strings(strs)
-						for i, s := range strs {
-							arr[i] = s
+					sortStringSliceInPlace(arr)
+				}
+				continue
+			}
+			if key == "dependentRequired" {
+				if depMap, ok := child.(map[string]any); ok {
+					for _, depVal := range depMap {
+						if arr, ok := depVal.([]any); ok {
+							sortStringSliceInPlace(arr)
 						}
 					}
 				}
+				continue
 			}
 			normalizeSchemaNode(child)
 		}
@@ -81,57 +117,81 @@ func normalizeSchemaNode(node any) {
 	}
 }
 
-func toToolDefinition(raw any) (ToolDefinition, bool) {
-	if td, ok := raw.(ToolDefinition); ok {
-		if td.Type == "" {
-			td.Type = "function"
+func sortStringSliceInPlace(arr []any) {
+	strs := make([]string, len(arr))
+	for i, item := range arr {
+		s, ok := item.(string)
+		if !ok {
+			return
 		}
-		if len(td.Function.Parameters) > 0 {
-			td.Function.Parameters = canonicalizeParameters(td.Function.Parameters)
-		}
-		return td, td.Function.Name != ""
+		strs[i] = s
 	}
-	if td, ok := raw.(*ToolDefinition); ok && td != nil {
-		cp := *td
-		if cp.Type == "" {
-			cp.Type = "function"
-		}
-		if len(cp.Function.Parameters) > 0 {
-			cp.Function.Parameters = canonicalizeParameters(cp.Function.Parameters)
-		}
-		return cp, cp.Function.Name != ""
+	sort.Strings(strs)
+	for i, s := range strs {
+		arr[i] = s
 	}
+}
 
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		return ToolDefinition{}, false
+func toToolDefinition(raw any) (ToolDefinition, error) {
+	if raw == nil {
+		return ToolDefinition{}, fmt.Errorf("tool definition is nil")
 	}
 
 	var td ToolDefinition
-	if err := json.Unmarshal(encoded, &td); err != nil {
-		return ToolDefinition{}, false
+	switch v := raw.(type) {
+	case ToolDefinition:
+		td = v
+	case *ToolDefinition:
+		if v == nil {
+			return ToolDefinition{}, fmt.Errorf("tool definition pointer is nil")
+		}
+		td = *v
+	default:
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return ToolDefinition{}, fmt.Errorf("marshal tool definition: %w", err)
+		}
+		if err := json.Unmarshal(encoded, &td); err != nil {
+			return ToolDefinition{}, fmt.Errorf("unmarshal tool definition: %w", err)
+		}
+	}
+
+	td.Function.Name = strings.TrimSpace(td.Function.Name)
+	if td.Function.Name == "" {
+		return ToolDefinition{}, fmt.Errorf("tool definition missing function.name")
 	}
 	if td.Type == "" {
 		td.Type = "function"
 	}
 	if len(td.Function.Parameters) > 0 {
-		td.Function.Parameters = canonicalizeParameters(td.Function.Parameters)
+		canon, err := canonicalizeParameters(td.Function.Parameters)
+		if err != nil {
+			return ToolDefinition{}, fmt.Errorf("tool %q: %w", td.Function.Name, err)
+		}
+		td.Function.Parameters = canon
 	}
-	return td, td.Function.Name != ""
+	return td, nil
 }
 
-// canonicalizeAndSortTools converts tool definitions into canonical ToolDefinition values,
-// sorts them lexicographically by function.name, and returns aligned (defs, names) slices.
-func canonicalizeAndSortTools(rawDefs []any) ([]any, []string) {
+// canonicalizeAndSortTools validates, canonicalizes, rejects empty/duplicate tool names,
+// sorts tools lexicographically by function.name, and returns aligned (defs, names) slices.
+func canonicalizeAndSortTools(rawDefs []any) ([]any, []string, error) {
 	if len(rawDefs) == 0 {
-		return nil, nil
+		return []any{}, []string{}, nil
 	}
 
 	typed := make([]ToolDefinition, 0, len(rawDefs))
+	seen := make(map[string]struct{}, len(rawDefs))
 	for _, raw := range rawDefs {
-		if td, ok := toToolDefinition(raw); ok {
-			typed = append(typed, td)
+		td, err := toToolDefinition(raw)
+		if err != nil {
+			return nil, nil, err
 		}
+		if _, dup := seen[td.Function.Name]; dup {
+			return nil, nil, fmt.Errorf("duplicate mcp tool %q", td.Function.Name)
+		}
+		seen[td.Function.Name] = struct{}{}
+		typed = append(typed, td)
 	}
 
 	sort.SliceStable(typed, func(i, j int) bool {
@@ -144,5 +204,18 @@ func canonicalizeAndSortTools(rawDefs []any) ([]any, []string) {
 		defs[i] = td
 		names[i] = td.Function.Name
 	}
-	return defs, names
+	return defs, names, nil
+}
+
+func cloneToolDefs(defs []any) []any {
+	out := make([]any, len(defs))
+	for i, def := range defs {
+		if td, ok := def.(ToolDefinition); ok {
+			td.Function.Parameters = bytes.Clone(td.Function.Parameters)
+			out[i] = td
+			continue
+		}
+		out[i] = def
+	}
+	return out
 }

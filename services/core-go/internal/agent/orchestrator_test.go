@@ -802,3 +802,67 @@ func TestOrchestrator_StaticPrefixByteIdenticalAcrossTurns(t *testing.T) {
 		t.Fatalf("unexpected user message with dynamic context: %q", msgs[1].Content)
 	}
 }
+
+func TestOrchestrator_TTFTIgnoresThinkBlocksClampRatioEmptyChoicesAndStructTools(t *testing.T) {
+	// 1. TTFT waits for first visible text outside <think>...</think>.
+	thinkLLM := &delayedStreamingLLM{
+		stubLLM: stubLLM{
+			responses: []gateway.ChatResponse{
+				{
+					Model: "ollama_chat/qwen3:4b",
+					Usage: gateway.Usage{
+						PromptTokens:         100,
+						CompletionTokens:     20,
+						TotalTokens:          120,
+						CacheReadInputTokens: 150, // > prompt_tokens to verify clamp to 1.0
+					},
+					Choices: []gateway.Choice{
+						{Message: gateway.Message{Role: "assistant", Content: "<think>long reasoning</think>Visible answer."}},
+					},
+				},
+			},
+		},
+		streamDeltas: [][]string{
+			{"<think>long reasoning</think>", "   ", "Visible answer."},
+		},
+	}
+	thinkLLM.firstDeltaDelay = 0
+	orch := NewOrchestrator(thinkLLM, nil, NewGuard("read_only", 6), "jarvis-local", nil)
+	res, err := orch.HandleTextStream(context.Background(), "trace-think-ttft", "Hi", func(int, string, string, int) {})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.CacheHitRatio != 1.0 {
+		t.Fatalf("expected CacheHitRatio clamped to 1.0, got %f", res.CacheHitRatio)
+	}
+	if computeCacheHitRatio(50, 0) != 0 {
+		t.Fatal("expected 0 ratio when prompt_tokens == 0")
+	}
+
+	// 2. Empty choices returns explicit error instead of panicking.
+	emptyLLM := &stubLLM{responses: []gateway.ChatResponse{{Model: "jarvis-fast"}}}
+	emptyOrch := NewOrchestrator(emptyLLM, nil, NewGuard("read_only", 6), "jarvis-fast", nil)
+	if _, err := emptyOrch.HandleText(context.Background(), "trace-empty", "Hi"); err == nil {
+		t.Fatal("expected error on empty choices")
+	}
+
+	// 3. extractToolName falls back to JSON for map[string]any wrapping a typed struct.
+	type fnStruct struct {
+		Name string `json:"name"`
+	}
+	mixed := map[string]any{"type": "function", "function": fnStruct{Name: "read_doc"}}
+	if got := extractToolName(mixed); got != "read_doc" {
+		t.Fatalf("expected extractToolName to resolve struct inside map[string]any, got %q", got)
+	}
+
+	// 4. SentenceSplitter.HasVisibleContent ignores think blocks and whitespace.
+	sp := NewSentenceSplitter()
+	_ = sp.Push("<think>secret thought</think>   ")
+	if sp.HasVisibleContent() {
+		t.Fatal("expected HasVisibleContent() == false for think-only/whitespace text")
+	}
+	_ = sp.Push("Hello")
+	if !sp.HasVisibleContent() {
+		t.Fatal("expected HasVisibleContent() == true after visible text")
+	}
+}

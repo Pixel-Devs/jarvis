@@ -80,16 +80,29 @@ func initMCPClient(ctx context.Context, c *client.Client) (*Host, error) {
 
 	rawDefs := make([]any, 0, len(toolsRes.Tools))
 	for _, t := range toolsRes.Tools {
+		var rawSchema any = t.InputSchema
+		if len(t.RawInputSchema) > 0 {
+			rawSchema = t.RawInputSchema
+		}
+		params, err := canonicalizeParameters(rawSchema)
+		if err != nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("canonicalize mcp tool %q: %w", t.Name, err)
+		}
 		rawDefs = append(rawDefs, ToolDefinition{
 			Type: "function",
 			Function: FunctionDefinition{
 				Name:        t.Name,
 				Description: t.Description,
-				Parameters:  canonicalizeParameters(t.InputSchema),
+				Parameters:  params,
 			},
 		})
 	}
-	defs, names := canonicalizeAndSortTools(rawDefs)
+	defs, names, err := canonicalizeAndSortTools(rawDefs)
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("validate mcp tools: %w", err)
+	}
 
 	return &Host{
 		client:    c,
@@ -100,9 +113,7 @@ func initMCPClient(ctx context.Context, c *client.Client) (*Host, error) {
 
 // ListTools returns OpenAI-compatible tool definitions for chat completion requests.
 func (h *Host) ListTools() []any {
-	out := make([]any, len(h.toolDefs))
-	copy(out, h.toolDefs)
-	return out
+	return cloneToolDefs(h.toolDefs)
 }
 
 // ToolNames returns the discovered MCP tool names.

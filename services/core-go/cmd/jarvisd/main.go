@@ -250,17 +250,23 @@ func main() {
 				TotalTokens:      res.Usage.TotalTokens,
 			}
 
+			cacheHitRatio := math.Round(res.CacheHitRatio*10000) / 10000
 			if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(handleErr, context.Canceled) {
 				logger.Info("agent request cancelled cleanly",
 					"trace_id", e.TraceID,
 					"model", model,
 					"iterations", res.Iterations,
 					"chunks", res.NextSeq,
+					"prompt_tokens", res.Usage.PromptTokens,
+					"completion_tokens", res.Usage.CompletionTokens,
+					"total_tokens", res.Usage.TotalTokens,
+					"cached_tokens", res.CachedTokens,
+					"cache_hit_ratio", cacheHitRatio,
+					"ttft_ms", res.TTFTMs,
 				)
 				return
 			}
 
-			cacheHitRatio := math.Round(res.CacheHitRatio*10000) / 10000
 			var outEnv events.Envelope
 			if handleErr != nil {
 				logger.Error("failed to process input text",

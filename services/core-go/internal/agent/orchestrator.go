@@ -51,26 +51,27 @@ func buildInitialMessages(userText string, dynamicContext ...string) []gateway.M
 }
 
 func extractToolName(raw any) string {
-	switch v := raw.(type) {
-	case map[string]any:
-		if fn, ok := v["function"].(map[string]any); ok {
-			if name, ok := fn["name"].(string); ok {
+	if raw == nil {
+		return ""
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if fn, ok := m["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok && name != "" {
 				return name
 			}
 		}
-	default:
-		encoded, err := json.Marshal(raw)
-		if err != nil {
-			return ""
-		}
-		var parsed struct {
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		}
-		if err := json.Unmarshal(encoded, &parsed); err == nil {
-			return parsed.Function.Name
-		}
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(encoded, &parsed); err == nil {
+		return parsed.Function.Name
 	}
 	return ""
 }
@@ -110,7 +111,11 @@ func computeCacheHitRatio(cachedTokens, promptTokens int) float64 {
 	if promptTokens <= 0 || cachedTokens <= 0 {
 		return 0
 	}
-	return float64(cachedTokens) / float64(promptTokens)
+	ratio := float64(cachedTokens) / float64(promptTokens)
+	if ratio > 1.0 {
+		return 1.0
+	}
+	return ratio
 }
 
 // LLMClient abstracts the AI Gateway chat client.
@@ -134,6 +139,8 @@ type ToolExecutor interface {
 }
 
 // Result contains the final agent response and execution metadata.
+// TTFTMs reports time-to-first-visible-text in milliseconds for the final LLM hop
+// (or total latency for non-streaming Chat), excluding hidden <think>...</think> blocks.
 type Result struct {
 	Text          string
 	RemainingText string
@@ -234,7 +241,8 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}
-				if !recordedTTFT && delta != "" {
+				emitted := splitter.Push(delta)
+				if !recordedTTFT && (len(emitted) > 0 || splitter.HasVisibleContent()) {
 					elapsed := time.Since(callStart).Milliseconds()
 					if elapsed < 0 {
 						elapsed = 0
@@ -242,7 +250,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 					ttftMs = elapsed
 					recordedTTFT = true
 				}
-				for _, sentence := range splitter.Push(delta) {
+				for _, sentence := range emitted {
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return ctxErr
 					}
@@ -253,7 +261,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			})
 		} else {
 			resp, err = o.llm.Chat(ctx, traceID, req)
-			if err == nil && !recordedTTFT && len(resp.Choices) > 0 && len(resp.Choices[0].Message.ToolCalls) == 0 {
+			if err == nil && !recordedTTFT && len(resp.Choices) > 0 && len(resp.Choices[0].Message.ToolCalls) == 0 && stripThinking(resp.Choices[0].Message.Content) != "" {
 				elapsed := time.Since(callStart).Milliseconds()
 				if elapsed < 0 {
 					elapsed = 0
@@ -263,23 +271,30 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			}
 		}
 
+		// Accumulate any partial/final usage and model before checking err/ctx.Err()
+		// so billed tokens on mid-stream errors or concurrent cancellations are retained.
+		if resp.Model != "" {
+			lastModel = resp.Model
+		}
+		if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 || resp.Usage.CachedTokens() > 0 {
+			totalUsage.PromptTokens += resp.Usage.PromptTokens
+			totalUsage.CompletionTokens += resp.Usage.CompletionTokens
+			if resp.Usage.TotalTokens > 0 {
+				totalUsage.TotalTokens += resp.Usage.TotalTokens
+			} else {
+				totalUsage.TotalTokens += resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+			}
+			totalCachedTokens += resp.Usage.CachedTokens()
+		}
+
 		if err != nil {
 			return makeResult("", "", breaker.Count()), err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return makeResult("", "", breaker.Count()), ctxErr
 		}
-
-		totalUsage.PromptTokens += resp.Usage.PromptTokens
-		totalUsage.CompletionTokens += resp.Usage.CompletionTokens
-		if resp.Usage.TotalTokens > 0 {
-			totalUsage.TotalTokens += resp.Usage.TotalTokens
-		} else {
-			totalUsage.TotalTokens += resp.Usage.PromptTokens + resp.Usage.CompletionTokens
-		}
-		totalCachedTokens += resp.Usage.CachedTokens()
-		if resp.Model != "" {
-			lastModel = resp.Model
+		if len(resp.Choices) == 0 {
+			return makeResult("", "", breaker.Count()), fmt.Errorf("ai gateway returned empty choices")
 		}
 
 		msg := resp.Choices[0].Message

@@ -224,3 +224,104 @@ func TestRegistry_ListToolsDeterministicOrderAndCanonicalJSON(t *testing.T) {
 		t.Fatalf("expected canonical sorted required array in JSON: %s", string(b1))
 	}
 }
+
+func TestCanonicalizeParameters_DataKeywordsLargeIntsAndValidation(t *testing.T) {
+	// Data-bearing keywords must NOT sort "required", while schema-level "required"
+	// and "dependentRequired" must sort, and large >2^53 integers must stay exact.
+	raw := `{
+		"type": "object",
+		"required": ["zeta", "alpha"],
+		"dependentRequired": {"alpha": ["z", "a"]},
+		"properties": {
+			"big": {"type": "integer", "maximum": 9007199254740993},
+			"filter": {
+				"type": "object",
+				"const": {"required": ["b", "a"]},
+				"default": {"required": ["d", "c"]},
+				"enum": [{"required": ["f", "e"]}],
+				"examples": [{"required": ["h", "g"]}]
+			},
+			"required": {"type": "array", "items": {"type": "string"}}
+		},
+		"additionalProperties": false
+	}`
+	canon, err := canonicalizeParameters(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("canonicalizeParameters failed: %v", err)
+	}
+	s := string(canon)
+	for _, want := range []string{
+		`"required":["alpha","zeta"]`,
+		`"dependentRequired":{"alpha":["a","z"]}`,
+		`"maximum":9007199254740993`,
+		`"const":{"required":["b","a"]}`,
+		`"default":{"required":["d","c"]}`,
+		`"enum":[{"required":["f","e"]}]`,
+		`"examples":[{"required":["h","g"]}]`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected %s in canonical schema JSON: %s", want, s)
+		}
+	}
+
+	if _, err := canonicalizeParameters(json.RawMessage(`["not-an-object"]`)); err == nil {
+		t.Fatal("expected error for non-object JSON schema")
+	}
+	if _, err := canonicalizeParameters(json.RawMessage(`{invalid`)); err == nil {
+		t.Fatal("expected error for malformed JSON schema")
+	}
+}
+
+func TestRegistry_RejectsDuplicateOrMismatchedToolsAndClonesParameters(t *testing.T) {
+	reg := NewRegistry()
+	base := &schemaStubProvider{
+		names: []string{"alpha"},
+		defs: []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":       "alpha",
+					"parameters": map[string]any{"type": "object", "required": []string{"b", "a"}},
+				},
+			},
+		},
+	}
+	if err := reg.Register("base", base); err != nil {
+		t.Fatalf("register base: %v", err)
+	}
+
+	// Intra-provider duplicate in ListTools must fail cleanly without mutating reg.
+	dupList := &schemaStubProvider{
+		names: []string{"beta"},
+		defs: []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "beta"}},
+			map[string]any{"type": "function", "function": map[string]any{"name": "beta"}},
+		},
+	}
+	if err := reg.Register("dup-list", dupList); err == nil {
+		t.Fatal("expected error for duplicate entry in ListTools")
+	}
+
+	// ToolNames/ListTools mismatch must fail cleanly without mutating reg.
+	mismatch := &schemaStubProvider{
+		names: []string{"gamma"},
+		defs:  []any{map[string]any{"type": "function", "function": map[string]any{"name": "delta"}}},
+	}
+	if err := reg.Register("mismatch", mismatch); err == nil {
+		t.Fatal("expected error for ToolNames/ListTools mismatch")
+	}
+
+	if !reflect.DeepEqual(reg.ToolNames(), []string{"alpha"}) {
+		t.Fatalf("registry mutated after failed Register calls: %v", reg.ToolNames())
+	}
+
+	// Mutating returned ToolDefinition.Parameters must not corrupt cached copy.
+	tools := reg.ListTools()
+	td := tools[0].(ToolDefinition)
+	td.Function.Parameters[0] = 'X'
+	toolsAgain := reg.ListTools()
+	tdAgain := toolsAgain[0].(ToolDefinition)
+	if tdAgain.Function.Parameters[0] != '{' {
+		t.Fatalf("expected cloned Parameters slice, got %q", string(tdAgain.Function.Parameters))
+	}
+}

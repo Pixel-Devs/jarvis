@@ -337,3 +337,76 @@ func TestClient_ChatStream_ParsesCachedTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_ChatStream_UsageMergeFallbackAndPartialRetention(t *testing.T) {
+	// 1. Stale total_tokens updated to prompt+completion when split chunks arrive,
+	//    and later cache_read_input_tokens overrides earlier prompt_tokens_details.
+	srvMerge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunks := []string{
+			`data: null`,
+			`data: {"id":"cmpl-m","model":"gemini/gemini-3.5-flash-lite","choices":[{"index":0,"delta":{"content":"Hi"}}],"usage":{"prompt_tokens":200,"completion_tokens":0,"total_tokens":200,"prompt_tokens_details":{"cached_tokens":100}}}`,
+			`data: {"id":"cmpl-m","model":"gemini/gemini-3.5-flash-lite","choices":[],"usage":{"completion_tokens":25,"cache_read_input_tokens":150}}`,
+			`data: [DONE]`,
+		}
+		for _, c := range chunks {
+			_, _ = w.Write([]byte(c + "\n\n"))
+		}
+	}))
+	defer srvMerge.Close()
+
+	client := NewClient(srvMerge.URL+"/v1", "sk-test", 5*time.Second)
+	resp, err := client.ChatStream(context.Background(), "trace-merge", ChatRequest{
+		Model:    "jarvis-fast",
+		Messages: []Message{{Role: "user", Content: "Hi"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if resp.Usage.TotalTokens != 225 || resp.Usage.CachedTokens() != 150 {
+		t.Fatalf("unexpected merged usage: %+v (cached=%d)", resp.Usage, resp.Usage.CachedTokens())
+	}
+
+	// 2. JSON fallback parses cached_tokens cleanly.
+	srvJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-j","model":"ollama_chat/qwen3:4b","choices":[{"index":0,"message":{"role":"assistant","content":"Fallback ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":80}}}`))
+	}))
+	defer srvJSON.Close()
+
+	jsonClient := NewClient(srvJSON.URL+"/v1", "sk-test", 5*time.Second)
+	var gotDelta string
+	jsonResp, err := jsonClient.ChatStream(context.Background(), "trace-json-fb", ChatRequest{
+		Model:    "jarvis-fast",
+		Messages: []Message{{Role: "user", Content: "Hi"}},
+	}, func(d string) error {
+		gotDelta += d
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected json fallback error: %v", err)
+	}
+	if gotDelta != "Fallback ok" || jsonResp.Usage.CachedTokens() != 80 {
+		t.Fatalf("unexpected json fallback delta=%q cached=%d", gotDelta, jsonResp.Usage.CachedTokens())
+	}
+
+	// 3. Partial usage retained when SSE stream fails mid-stream.
+	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"id":"cmpl-e","model":"gemini/gemini-3.5-flash-lite","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0,"total_tokens":100,"cache_read_input_tokens":60}}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {bad-json` + "\n\n"))
+	}))
+	defer srvErr.Close()
+
+	errClient := NewClient(srvErr.URL+"/v1", "sk-test", 5*time.Second)
+	partial, err := errClient.ChatStream(context.Background(), "trace-sse-err", ChatRequest{
+		Model:    "jarvis-fast",
+		Messages: []Message{{Role: "user", Content: "Hi"}},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected decode error on malformed SSE chunk")
+	}
+	if partial.Model != "gemini/gemini-3.5-flash-lite" || partial.Usage.PromptTokens != 100 || partial.Usage.CachedTokens() != 60 {
+		t.Fatalf("expected partial usage retained on SSE error, got %+v", partial)
+	}
+}

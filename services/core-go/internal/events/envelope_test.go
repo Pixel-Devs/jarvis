@@ -141,6 +141,9 @@ func TestNewResponseChunkAndFinal_RoundTrip(t *testing.T) {
 	if !ok || usageMap["total_tokens"] != float64(125) {
 		t.Fatalf("expected usage.total_tokens=125, got %v", decodedFinal.Payload["usage"])
 	}
+	if len(usageMap) != 3 {
+		t.Fatalf("expected strictly 3 keys in payload.usage per events.schema.json ($defs.Usage additionalProperties: false), got %v", usageMap)
+	}
 }
 
 func TestNewSysState_RoundTrip(t *testing.T) {
