@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"sync"
@@ -259,6 +260,7 @@ func main() {
 				return
 			}
 
+			cacheHitRatio := math.Round(res.CacheHitRatio*10000) / 10000
 			var outEnv events.Envelope
 			if handleErr != nil {
 				logger.Error("failed to process input text",
@@ -269,6 +271,9 @@ func main() {
 					"prompt_tokens", res.Usage.PromptTokens,
 					"completion_tokens", res.Usage.CompletionTokens,
 					"total_tokens", res.Usage.TotalTokens,
+					"cached_tokens", res.CachedTokens,
+					"cache_hit_ratio", cacheHitRatio,
+					"ttft_ms", res.TTFTMs,
 					"error", handleErr,
 				)
 				outEnv = events.NewResponseFinal(e.TraceID, "", model, res.NextSeq, res.Iterations, usagePayload, handleErr.Error())
@@ -281,6 +286,9 @@ func main() {
 					"prompt_tokens", res.Usage.PromptTokens,
 					"completion_tokens", res.Usage.CompletionTokens,
 					"total_tokens", res.Usage.TotalTokens,
+					"cached_tokens", res.CachedTokens,
+					"cache_hit_ratio", cacheHitRatio,
+					"ttft_ms", res.TTFTMs,
 				)
 				outEnv = events.NewResponseFinal(e.TraceID, res.RemainingText, model, res.NextSeq, res.Iterations, usagePayload, "")
 			}

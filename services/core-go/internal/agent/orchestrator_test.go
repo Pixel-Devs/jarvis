@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -601,5 +604,201 @@ func TestOrchestrator_ParallelReadOnlyToolsPreserveOrder(t *testing.T) {
 		if gotToolOrder[i] != want[i] {
 			t.Fatalf("tool order mismatch at %d: got %q want %q", i, gotToolOrder[i], want[i])
 		}
+	}
+}
+
+type delayedStreamingLLM struct {
+	stubLLM
+	streamDeltas    [][]string
+	firstDeltaDelay time.Duration
+	requests        []gateway.ChatRequest
+}
+
+func (s *delayedStreamingLLM) ChatStream(_ context.Context, _ string, req gateway.ChatRequest, onDelta func(string) error) (gateway.ChatResponse, error) {
+	s.requests = append(s.requests, req)
+	idx := s.calls
+	s.calls++
+	if idx < len(s.errs) && s.errs[idx] != nil {
+		return gateway.ChatResponse{}, s.errs[idx]
+	}
+	if idx < len(s.streamDeltas) && onDelta != nil {
+		for di, d := range s.streamDeltas[idx] {
+			if di == 0 && s.firstDeltaDelay > 0 {
+				time.Sleep(s.firstDeltaDelay)
+			}
+			if err := onDelta(d); err != nil {
+				return gateway.ChatResponse{}, err
+			}
+		}
+	}
+	if idx >= len(s.responses) {
+		idx = len(s.responses) - 1
+	}
+	return s.responses[idx], nil
+}
+
+type shuffledTools struct {
+	calls int
+}
+
+func (s *shuffledTools) ListTools() []any {
+	s.calls++
+	a := map[string]any{"type": "function", "function": map[string]any{"name": "list_docs", "description": "List docs"}}
+	b := map[string]any{"type": "function", "function": map[string]any{"name": "read_doc", "description": "Read doc"}}
+	c := map[string]any{"type": "function", "function": map[string]any{"name": "create_note", "description": "Create note"}}
+	if s.calls%2 == 1 {
+		return []any{b, c, a}
+	}
+	return []any{a, b, c}
+}
+
+func (s *shuffledTools) Classify(_ string) ToolAccess                 { return ToolReadOnly }
+func (s *shuffledTools) Execute(_ context.Context, _, _, _ string) (string, error) { return "ok", nil }
+
+func TestOrchestrator_AccumulatesCachedTokensHitRatioAndTTFT(t *testing.T) {
+	toolCall := func(id string) []gateway.ToolCall {
+		return []gateway.ToolCall{
+			{
+				ID:       id,
+				Type:     "function",
+				Function: gateway.ToolFunction{Name: "read_doc", Arguments: `{"path":"ROADMAP.md"}`},
+			},
+		}
+	}
+
+	llm := &delayedStreamingLLM{
+		firstDeltaDelay: 15 * time.Millisecond,
+		stubLLM: stubLLM{
+			responses: []gateway.ChatResponse{
+				{
+					Model: "gemini/gemini-3.5-flash-lite",
+					Usage: gateway.Usage{
+						PromptTokens:        200,
+						CompletionTokens:    10,
+						TotalTokens:         210,
+						PromptTokensDetails: &gateway.PromptTokensDetails{CachedTokens: 150},
+					},
+					Choices: []gateway.Choice{
+						{Message: gateway.Message{Role: "assistant", ToolCalls: toolCall("c1")}},
+					},
+				},
+				{
+					Model: "gemini/gemini-3.5-flash-lite",
+					Usage: gateway.Usage{
+						PromptTokens:         300,
+						CompletionTokens:     20,
+						TotalTokens:          320,
+						CacheReadInputTokens: 200,
+					},
+					Choices: []gateway.Choice{
+						{Message: gateway.Message{Role: "assistant", Content: "All done."}},
+					},
+				},
+			},
+		},
+		streamDeltas: [][]string{
+			nil,
+			{"All ", "done."},
+		},
+	}
+
+	tools := &stubTools{access: ToolReadOnly}
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+
+	res, err := orch.HandleTextStream(context.Background(), "trace-cache-1", "Check roadmap", func(int, string, string, int) {})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if res.CachedTokens != 350 {
+		t.Fatalf("expected 350 cached tokens (150 + 200), got %d", res.CachedTokens)
+	}
+	if res.Usage.CachedTokens() != 350 {
+		t.Fatalf("expected Usage.CachedTokens() = 350, got %d", res.Usage.CachedTokens())
+	}
+	wantRatio := 350.0 / 500.0
+	if math.Abs(res.CacheHitRatio-wantRatio) > 1e-6 {
+		t.Fatalf("expected cache hit ratio %.4f, got %.6f", wantRatio, res.CacheHitRatio)
+	}
+	if res.TTFTMs < 10 {
+		t.Fatalf("expected TTFTMs >= 10ms with 15ms first-delta delay, got %d", res.TTFTMs)
+	}
+
+	// Partial cached telemetry preserved on mid-loop error.
+	midErr := errors.New("gateway down")
+	errLLM := &stubLLM{
+		responses: []gateway.ChatResponse{
+			{
+				Model: "gemini/gemini-3.5-flash-lite",
+				Usage: gateway.Usage{
+					PromptTokens:        100,
+					CompletionTokens:    10,
+					TotalTokens:         110,
+					PromptTokensDetails: &gateway.PromptTokensDetails{CachedTokens: 80},
+				},
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", ToolCalls: toolCall("c-err")}},
+				},
+			},
+		},
+		errs: []error{nil, midErr},
+	}
+	errOrch := NewOrchestrator(errLLM, &stubTools{access: ToolReadOnly}, NewGuard("read_only", 6), "jarvis-fast", nil)
+	partial, err := errOrch.HandleText(context.Background(), "trace-cache-err", "Check docs")
+	if !errors.Is(err, midErr) {
+		t.Fatalf("expected midErr, got %v", err)
+	}
+	if partial.CachedTokens != 80 || math.Abs(partial.CacheHitRatio-0.8) > 1e-6 {
+		t.Fatalf("expected partial cached=80 ratio=0.8, got cached=%d ratio=%f", partial.CachedTokens, partial.CacheHitRatio)
+	}
+	if partial.TTFTMs < 0 {
+		t.Fatalf("expected TTFTMs >= 0, got %d", partial.TTFTMs)
+	}
+}
+
+func TestOrchestrator_StaticPrefixByteIdenticalAcrossTurns(t *testing.T) {
+	llm := &captureLLM{
+		responses: []gateway.ChatResponse{
+			{
+				Model: "jarvis-fast",
+				Choices: []gateway.Choice{
+					{Message: gateway.Message{Role: "assistant", Content: "ok"}},
+				},
+			},
+		},
+	}
+
+	tools := &shuffledTools{}
+	orch := NewOrchestrator(llm, tools, NewGuard("read_only", 6), "jarvis-fast", nil)
+
+	if _, err := orch.HandleText(context.Background(), "trace-a", "First question"); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if _, err := orch.HandleText(context.Background(), "trace-b", "Second completely different question"); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+
+	if len(llm.requests) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(llm.requests))
+	}
+
+	sys1, _ := json.Marshal(llm.requests[0].Messages[0])
+	sys2, _ := json.Marshal(llm.requests[1].Messages[0])
+	if !bytes.Equal(sys1, sys2) {
+		t.Fatalf("system prefix differed between turns:\n1: %s\n2: %s", string(sys1), string(sys2))
+	}
+
+	tools1, _ := json.Marshal(llm.requests[0].Tools)
+	tools2, _ := json.Marshal(llm.requests[1].Tools)
+	if !bytes.Equal(tools1, tools2) {
+		t.Fatalf("tools prefix differed between turns:\n1: %s\n2: %s", string(tools1), string(tools2))
+	}
+
+	// Verify buildInitialMessages appends dynamic context exclusively to the user message.
+	msgs := buildInitialMessages("Explain this error", "   ", "Active window: terminal", "Clipboard: panic: nil")
+	if len(msgs) != 2 || msgs[0].Role != "system" || msgs[0].Content != DefaultSystemPrompt {
+		t.Fatalf("expected immutable static system message at index 0, got %+v", msgs)
+	}
+	if msgs[1].Role != "user" || msgs[1].Content != "Explain this error\n\nActive window: terminal\n\nClipboard: panic: nil" {
+		t.Fatalf("unexpected user message with dynamic context: %q", msgs[1].Content)
 	}
 }

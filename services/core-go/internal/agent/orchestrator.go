@@ -2,20 +2,116 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"jarvis/services/core-go/internal/gateway"
 )
 
-// DefaultSystemPrompt is the static prefix used for all V1 interactions to enable prompt caching.
+// DefaultSystemPrompt is the immutable static prefix used for all V1 interactions
+// to maximize implicit prompt caching on providers such as Gemini Flash.
+// Never embed timestamps, trace_id, or dynamic runtime context in this prompt.
 const DefaultSystemPrompt = `You are Jarvis, a concise, accurate, local-first personal AI assistant running in a terminal environment.
 Never claim to modify files or execute actions that were blocked or denied by the safety guard or approval gate. If a tool is blocked or denied, clearly inform the user and do not retry it automatically.
 When documentation or notes tools (list_docs, read_doc, list_notes, read_note) are available, inspect the relevant files before answering instead of guessing.
 Always reply in the same language as the user's message. Keep spoken responses concise and avoid excessive Markdown symbols (like ** or backticks) so text-to-speech sounds natural.
 Keep answers direct, helpful, and easy to read in a terminal.`
+
+// staticSystemMessage returns the invariant system message placed at messages[0].
+func staticSystemMessage() gateway.Message {
+	return gateway.Message{Role: "system", Content: DefaultSystemPrompt}
+}
+
+// buildInitialMessages constructs the initial conversation slice keeping the static
+// system message strictly immutable at index 0. Any dynamic context (e.g. V1.5 host
+// context such as clipboard/active window/OCR) is appended exclusively to the end of
+// the user message so the [system + tools] prefix remains byte-for-byte identical.
+func buildInitialMessages(userText string, dynamicContext ...string) []gateway.Message {
+	userContent := userText
+	for _, ctx := range dynamicContext {
+		trimmed := strings.TrimSpace(ctx)
+		if trimmed == "" {
+			continue
+		}
+		if strings.TrimSpace(userContent) == "" {
+			userContent = trimmed
+		} else {
+			userContent = userContent + "\n\n" + trimmed
+		}
+	}
+	return []gateway.Message{
+		staticSystemMessage(),
+		{Role: "user", Content: userContent},
+	}
+}
+
+func extractToolName(raw any) string {
+	switch v := raw.(type) {
+	case map[string]any:
+		if fn, ok := v["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok {
+				return name
+			}
+		}
+	default:
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return ""
+		}
+		var parsed struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(encoded, &parsed); err == nil {
+			return parsed.Function.Name
+		}
+	}
+	return ""
+}
+
+// sortedToolDefs returns tool definitions stably sorted lexicographically by function.name
+// so even custom/mock ToolExecutors preserve a deterministic [system + tools] prefix.
+func sortedToolDefs(tools ToolExecutor) []any {
+	if tools == nil {
+		return nil
+	}
+	raw := tools.ListTools()
+	if len(raw) == 0 {
+		return nil
+	}
+	type indexedTool struct {
+		name string
+		def  any
+	}
+	items := make([]indexedTool, len(raw))
+	for i, def := range raw {
+		items[i] = indexedTool{
+			name: extractToolName(def),
+			def:  def,
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].name < items[j].name
+	})
+	out := make([]any, len(items))
+	for i, item := range items {
+		out[i] = item.def
+	}
+	return out
+}
+
+func computeCacheHitRatio(cachedTokens, promptTokens int) float64 {
+	if promptTokens <= 0 || cachedTokens <= 0 {
+		return 0
+	}
+	return float64(cachedTokens) / float64(promptTokens)
+}
 
 // LLMClient abstracts the AI Gateway chat client.
 type LLMClient interface {
@@ -45,6 +141,9 @@ type Result struct {
 	Model         string
 	Iterations    int
 	Usage         gateway.Usage
+	CachedTokens  int
+	CacheHitRatio float64
+	TTFTMs        int64
 }
 
 // Orchestrator coordinates LLM calls, tool execution, and safety guards.
@@ -84,21 +183,36 @@ func (o *Orchestrator) HandleText(ctx context.Context, traceID, userText string)
 
 // HandleTextStream processes a user text prompt, streaming complete sentences via onSentence when supported.
 func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText string, onSentence SentenceCallback) (Result, error) {
-	messages := []gateway.Message{
-		{Role: "system", Content: DefaultSystemPrompt},
-		{Role: "user", Content: userText},
-	}
-
-	var toolDefs []any
-	if o.tools != nil {
-		toolDefs = o.tools.ListTools()
-	}
+	messages := buildInitialMessages(userText)
+	toolDefs := sortedToolDefs(o.tools)
 
 	breaker := o.guard.NewTraceBreaker(traceID)
 	var totalUsage gateway.Usage
+	totalCachedTokens := 0
+	var ttftMs int64
+	recordedTTFT := false
 	lastModel := o.model
 	seq := 0
 	streamClient, canStream := o.llm.(StreamingLLMClient)
+
+	makeResult := func(text, rem string, iter int) Result {
+		if totalCachedTokens > 0 {
+			totalUsage.PromptTokensDetails = &gateway.PromptTokensDetails{
+				CachedTokens: totalCachedTokens,
+			}
+		}
+		return Result{
+			Text:          text,
+			RemainingText: rem,
+			NextSeq:       seq,
+			Model:         lastModel,
+			Iterations:    iter,
+			Usage:         totalUsage,
+			CachedTokens:  totalCachedTokens,
+			CacheHitRatio: computeCacheHitRatio(totalCachedTokens, totalUsage.PromptTokens),
+			TTFTMs:        ttftMs,
+		}
+	}
 
 	for {
 		req := gateway.ChatRequest{
@@ -113,11 +227,20 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			splitter *SentenceSplitter
 		)
 
+		callStart := time.Now()
 		if onSentence != nil && canStream {
 			splitter = NewSentenceSplitter()
 			resp, err = streamClient.ChatStream(ctx, traceID, req, func(delta string) error {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
+				}
+				if !recordedTTFT && delta != "" {
+					elapsed := time.Since(callStart).Milliseconds()
+					if elapsed < 0 {
+						elapsed = 0
+					}
+					ttftMs = elapsed
+					recordedTTFT = true
 				}
 				for _, sentence := range splitter.Push(delta) {
 					if ctxErr := ctx.Err(); ctxErr != nil {
@@ -130,13 +253,21 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			})
 		} else {
 			resp, err = o.llm.Chat(ctx, traceID, req)
+			if err == nil && !recordedTTFT && len(resp.Choices) > 0 && len(resp.Choices[0].Message.ToolCalls) == 0 {
+				elapsed := time.Since(callStart).Milliseconds()
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				ttftMs = elapsed
+				recordedTTFT = true
+			}
 		}
 
 		if err != nil {
-			return Result{Model: lastModel, NextSeq: seq, Iterations: breaker.Count(), Usage: totalUsage}, err
+			return makeResult("", "", breaker.Count()), err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Result{Model: lastModel, NextSeq: seq, Iterations: breaker.Count(), Usage: totalUsage}, ctxErr
+			return makeResult("", "", breaker.Count()), ctxErr
 		}
 
 		totalUsage.PromptTokens += resp.Usage.PromptTokens
@@ -146,6 +277,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 		} else {
 			totalUsage.TotalTokens += resp.Usage.PromptTokens + resp.Usage.CompletionTokens
 		}
+		totalCachedTokens += resp.Usage.CachedTokens()
 		if resp.Model != "" {
 			lastModel = resp.Model
 		}
@@ -158,26 +290,19 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			if splitter != nil {
 				rem = splitter.Flush()
 			}
-			return Result{
-				Text:          clean,
-				RemainingText: rem,
-				NextSeq:       seq,
-				Model:         lastModel,
-				Iterations:    breaker.Count(),
-				Usage:         totalUsage,
-			}, nil
+			return makeResult(clean, rem, breaker.Count()), nil
 		}
 
 		iter, err := breaker.Next()
 		if err != nil {
 			o.logger.Warn("circuit breaker tripped", "trace_id", traceID, "iterations", iter, "error", err)
-			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, err
+			return makeResult("", "", iter), err
 		}
 
 		messages = append(messages, msg)
 
 		if o.tools == nil {
-			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, fmt.Errorf("model requested tool execution without configured MCP tools")
+			return makeResult("", "", iter), fmt.Errorf("model requested tool execution without configured MCP tools")
 		}
 
 		type plannedCall struct {
@@ -192,11 +317,11 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			needsConfirm, authErr := o.guard.RequiresConfirmation(tc.Function.Name, access)
 			if authErr != nil {
 				o.logger.Warn("tool blocked by guard", "trace_id", traceID, "tool", tc.Function.Name, "access", access, "error", authErr)
-				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, authErr
+				return makeResult("", "", iter), authErr
 			}
 			if needsConfirm && o.confirmer == nil {
 				o.logger.Warn("tool blocked: no approval gate configured", "trace_id", traceID, "tool", tc.Function.Name, "access", access)
-				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, fmt.Errorf("%w (%s)", ErrConfirmationRequired, tc.Function.Name)
+				return makeResult("", "", iter), fmt.Errorf("%w (%s)", ErrConfirmationRequired, tc.Function.Name)
 			}
 			planned[i] = plannedCall{
 				tc:           tc,
@@ -206,7 +331,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 		}
 
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+			return makeResult("", "", iter), ctxErr
 		}
 
 		outputs := make([]string, len(planned))
@@ -236,7 +361,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				roWG.Wait()
-				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+				return makeResult("", "", iter), ctxErr
 			}
 			tc := item.tc
 			dec, confErr := o.confirmer.RequestApproval(ctx, ConfirmRequest{
@@ -256,7 +381,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			if confErr != nil || !dec.Approved {
 				if ctx.Err() != nil {
 					roWG.Wait()
-					return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctx.Err()
+					return makeResult("", "", iter), ctx.Err()
 				}
 				reason := dec.Reason
 				if reason == "" && confErr != nil {
@@ -268,7 +393,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				roWG.Wait()
-				return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+				return makeResult("", "", iter), ctxErr
 			}
 
 			o.logger.Info("executing gated mcp tool",
@@ -283,7 +408,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 			if execErr != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					roWG.Wait()
-					return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, ctxErr
+					return makeResult("", "", iter), ctxErr
 				}
 				out = fmt.Sprintf("tool error: %v", execErr)
 			}
@@ -293,7 +418,7 @@ func (o *Orchestrator) HandleTextStream(ctx context.Context, traceID, userText s
 		roWG.Wait()
 
 		if err := ctx.Err(); err != nil {
-			return Result{Model: lastModel, NextSeq: seq, Iterations: iter, Usage: totalUsage}, err
+			return makeResult("", "", iter), err
 		}
 
 		for i, tc := range msg.ToolCalls {

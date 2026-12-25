@@ -57,11 +57,30 @@ type ChatResponse struct {
 	Usage   Usage    `json:"usage,omitempty"`
 }
 
+// PromptTokensDetails reports token breakdowns (e.g. prompt caching) returned by OpenAI/LiteLLM gateways.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
+}
+
 // Usage reports token consumption returned by OpenAI-compatible gateways.
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens         int                  `json:"prompt_tokens"`
+	CompletionTokens     int                  `json:"completion_tokens"`
+	TotalTokens          int                  `json:"total_tokens"`
+	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	CacheReadInputTokens int                  `json:"cache_read_input_tokens,omitempty"`
+}
+
+// CachedTokens returns cached prompt tokens from either prompt_tokens_details.cached_tokens
+// or LiteLLM's alternative cache_read_input_tokens field.
+func (u Usage) CachedTokens() int {
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		return u.CacheReadInputTokens
+	}
+	return 0
 }
 
 // Choice represents one completion candidate.
@@ -263,7 +282,22 @@ func (c *Client) ChatStream(ctx context.Context, traceID string, req ChatRequest
 			respModel = chunk.Model
 		}
 		if chunk.Usage != nil {
-			usage = *chunk.Usage
+			if chunk.Usage.PromptTokens > 0 {
+				usage.PromptTokens = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				usage.CompletionTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.TotalTokens > 0 {
+				usage.TotalTokens = chunk.Usage.TotalTokens
+			}
+			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				cp := *chunk.Usage.PromptTokensDetails
+				usage.PromptTokensDetails = &cp
+			}
+			if chunk.Usage.CacheReadInputTokens > 0 {
+				usage.CacheReadInputTokens = chunk.Usage.CacheReadInputTokens
+			}
 		}
 
 		for _, ch := range chunk.Choices {
