@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Stdout};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show as ShowCursor;
@@ -22,6 +23,10 @@ use crate::audio::{
     play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE,
 };
 use crate::audio_queue::AudioPlayerHandle;
+use crate::context::{
+    collect_host_context, max_context_field_bytes_from_env, parse_context_command, ContextCommand,
+    ContextProvider, HostContext, HostContextProvider,
+};
 use crate::events::{
     parse_agent_confirm, parse_agent_response, parse_sys_state, CancelReason, ConfirmDecision,
     ConfirmRequest, Envelope, SUBJECT_AGENT_CONFIRM, SUBJECT_AGENT_CONFIRM_REPLY,
@@ -82,6 +87,7 @@ struct ChatEntry {
     trace_id: String,
     role: &'static str,
     model: Option<String>,
+    context_badge: Option<String>,
     chunks: BTreeMap<u64, String>,
     error: Option<String>,
     is_final: bool,
@@ -111,6 +117,11 @@ enum InternalMsg {
     SttDone {
         trace_id: String,
         result: Result<String, String>,
+    },
+    ContextCaptured {
+        capture_seq: u64,
+        prompt: String,
+        result: Result<(HostContext, Vec<String>), String>,
     },
 }
 
@@ -165,6 +176,8 @@ struct TuiApp {
     handsfree_stream: Option<ContinuousInputStream>,
     active_trace_id: Option<String>,
     cancelled_traces: VecDeque<String>,
+    capturing_context: bool,
+    capture_seq: u64,
 }
 
 impl TuiApp {
@@ -187,7 +200,31 @@ impl TuiApp {
             handsfree_stream: None,
             active_trace_id: None,
             cancelled_traces: VecDeque::with_capacity(MAX_CANCELLED_TRACES),
+            capturing_context: false,
+            capture_seq: 0,
         }
+    }
+
+    fn begin_context_capture(&mut self) -> u64 {
+        self.capture_seq = self.capture_seq.wrapping_add(1);
+        self.capturing_context = true;
+        self.status_note = Some("Capturing host context...".to_string());
+        self.capture_seq
+    }
+
+    fn cancel_context_capture(&mut self) {
+        if self.capturing_context {
+            self.capture_seq = self.capture_seq.wrapping_add(1);
+            self.capturing_context = false;
+        }
+    }
+
+    fn accept_context_capture(&mut self, capture_seq: u64) -> bool {
+        if !self.capturing_context || capture_seq != self.capture_seq {
+            return false;
+        }
+        self.capturing_context = false;
+        true
     }
 
     fn mark_cancelled(&mut self, trace_id: String) {
@@ -216,6 +253,7 @@ impl TuiApp {
             trace_id,
             role: "approval",
             model: None,
+            context_badge: None,
             chunks,
             error: None,
             is_final: true,
@@ -240,12 +278,22 @@ impl TuiApp {
     }
 
     fn push_user_message(&mut self, trace_id: String, text: String) {
+        self.push_user_message_with_badge(trace_id, text, None);
+    }
+
+    fn push_user_message_with_badge(
+        &mut self,
+        trace_id: String,
+        text: String,
+        context_badge: Option<String>,
+    ) {
         let mut chunks = BTreeMap::new();
         chunks.insert(0, text);
         let user_entry = ChatEntry {
             trace_id: trace_id.clone(),
             role: "you",
             model: None,
+            context_badge,
             chunks,
             error: None,
             is_final: true,
@@ -317,6 +365,7 @@ impl TuiApp {
                 trace_id,
                 role: "jarvis",
                 model,
+                context_badge: None,
                 chunks,
                 error,
                 is_final,
@@ -504,6 +553,10 @@ pub async fn run_tui(
                                     }
                                     continue;
                                 }
+                                if let Some(cmd) = parse_context_command(&text) {
+                                    spawn_context_capture(&mut app, cmd, &internal_tx, Arc::new(HostContextProvider));
+                                    continue;
+                                }
                                 if text.starts_with('/') {
                                     app.status_note = Some(format!("Unknown command: {text}"));
                                     continue;
@@ -614,37 +667,71 @@ pub async fn run_tui(
                 }
             }
             maybe_internal = internal_rx.recv() => {
-                if let Some(InternalMsg::SttDone { trace_id, result }) = maybe_internal {
-                    if !trace_id.is_empty()
-                        && (app.is_cancelled(&trace_id)
-                            || app.active_trace_id.as_deref() != Some(trace_id.as_str()))
-                    {
-                        continue;
-                    }
-                    match result {
-                        Ok(transcript) => {
-                            let already_replied = app.has_agent_reply(&trace_id);
-                            app.push_user_message(trace_id, format!("[stt] {transcript}"));
-                            if !already_replied {
-                                app.activity = ActivityState::Thinking;
-                            }
-                            app.status_note = None;
+                match maybe_internal {
+                    Some(InternalMsg::SttDone { trace_id, result }) => {
+                        if !trace_id.is_empty()
+                            && (app.is_cancelled(&trace_id)
+                                || app.active_trace_id.as_deref() != Some(trace_id.as_str()))
+                        {
+                            continue;
                         }
-                        Err(err) => {
-                            if !trace_id.is_empty() {
-                                if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
-                                    app.active_trace_id = None;
+                        match result {
+                            Ok(transcript) => {
+                                let already_replied = app.has_agent_reply(&trace_id);
+                                app.push_user_message(trace_id, format!("[stt] {transcript}"));
+                                if !already_replied {
+                                    app.activity = ActivityState::Thinking;
                                 }
-                                audio_player.stop_if_trace(&trace_id);
+                                app.status_note = None;
                             }
-                            app.activity = if app.handsfree_enabled {
-                                ActivityState::Listening
-                            } else {
-                                ActivityState::Idle
-                            };
-                            app.status_note = Some(err);
+                            Err(err) => {
+                                if !trace_id.is_empty() {
+                                    if app.active_trace_id.as_deref() == Some(trace_id.as_str()) {
+                                        app.active_trace_id = None;
+                                    }
+                                    audio_player.stop_if_trace(&trace_id);
+                                }
+                                app.activity = if app.handsfree_enabled {
+                                    ActivityState::Listening
+                                } else {
+                                    ActivityState::Idle
+                                };
+                                app.status_note = Some(err);
+                            }
                         }
                     }
+                    Some(InternalMsg::ContextCaptured { capture_seq, prompt, result }) => {
+                        if !app.accept_context_capture(capture_seq) {
+                            continue;
+                        }
+                        match result {
+                            Ok((ctx, warnings)) => {
+                                let warn_note = if warnings.is_empty() {
+                                    None
+                                } else {
+                                    Some(warnings.join("; "))
+                                };
+                                if let Err(err) = submit_prompt_with_context(
+                                    &client,
+                                    &mut app,
+                                    &mut handsfree_proc,
+                                    &audio_player,
+                                    &prompt,
+                                    Some(ctx),
+                                )
+                                .await
+                                {
+                                    app.status_note = Some(err);
+                                } else if warn_note.is_some() {
+                                    app.status_note = warn_note;
+                                }
+                            }
+                            Err(err) => {
+                                app.status_note = Some(err);
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             maybe_frame = frame_rx.recv(), if app.handsfree_enabled => {
@@ -796,6 +883,7 @@ async fn stop_active_audio_and_cancel(
     handsfree_proc: &mut Option<HandsFreeProcessor>,
     audio_player: &AudioPlayerHandle,
 ) {
+    app.cancel_context_capture();
     let target = app
         .active_trace_id
         .take()
@@ -889,12 +977,50 @@ fn toggle_handsfree(
     }
 }
 
+fn spawn_context_capture(
+    app: &mut TuiApp,
+    cmd: ContextCommand,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    provider: Arc<dyn ContextProvider>,
+) {
+    if app.recording.is_some() {
+        app.status_note = Some("Stop PTT recording before capturing host context".to_string());
+        return;
+    }
+    if app.capturing_context {
+        app.status_note = Some("Context capture already in progress".to_string());
+        return;
+    }
+    let capture_seq = app.begin_context_capture();
+    let max_bytes = max_context_field_bytes_from_env();
+    let tx = internal_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = collect_host_context(&*provider, &cmd.sources, max_bytes, cmd.allow_partial);
+        let _ = tx.send(InternalMsg::ContextCaptured {
+            capture_seq,
+            prompt: cmd.prompt,
+            result,
+        });
+    });
+}
+
 async fn submit_prompt(
     client: &async_nats::Client,
     app: &mut TuiApp,
     handsfree_proc: &mut Option<HandsFreeProcessor>,
     audio_player: &AudioPlayerHandle,
     text: &str,
+) -> Result<(), String> {
+    submit_prompt_with_context(client, app, handsfree_proc, audio_player, text, None).await
+}
+
+async fn submit_prompt_with_context(
+    client: &async_nats::Client,
+    app: &mut TuiApp,
+    handsfree_proc: &mut Option<HandsFreeProcessor>,
+    audio_player: &AudioPlayerHandle,
+    text: &str,
+    context: Option<HostContext>,
 ) -> Result<(), String> {
     if app.recording.is_some() {
         app.status_note = Some("Stop PTT recording before sending a text prompt".to_string());
@@ -907,13 +1033,15 @@ async fn submit_prompt(
         app.mark_cancelled(prev.clone());
         let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
     }
-    let env = Envelope::new_input_text(text);
+    let badge = context.as_ref().and_then(HostContext::badge_label);
+    let env = Envelope::new_input_text_with_context(text, context);
     let trace_id = env.trace_id.clone();
     let payload = serde_json::to_vec(&env).map_err(|e| format!("serialize failed: {e}"))?;
 
     app.active_trace_id = Some(trace_id.clone());
     audio_player.activate_trace(trace_id.clone());
-    app.push_user_message(trace_id.clone(), text.to_string());
+    // Store only the user prompt and discreet source badge; never render raw clipboard/OCR content.
+    app.push_user_message_with_badge(trace_id.clone(), text.to_string(), badge);
     app.activity = ActivityState::Thinking;
     app.status_note = None;
 
@@ -1012,6 +1140,15 @@ fn short_trace_id(trace_id: &str) -> &str {
     }
 }
 
+fn format_entry_label(entry: &ChatEntry) -> String {
+    let short_trace = short_trace_id(&entry.trace_id);
+    match (&entry.model, &entry.context_badge, entry.role) {
+        (Some(m), _, "jarvis") => format!("jarvis [{m} | {short_trace}]> "),
+        (_, Some(badge), "you") => format!("you [{short_trace} | {badge}]> "),
+        _ => format!("{} [{short_trace}]> ", entry.role),
+    }
+}
+
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let has_confirm = !app.pending_confirms.is_empty();
     let chunks = if has_confirm {
@@ -1069,12 +1206,11 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     ]);
 
     let status_widget = Paragraph::new(status_line)
-        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.3 Status "));
+        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.5 Status "));
     f.render_widget(status_widget, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
     for entry in &app.entries {
-        let short_trace = short_trace_id(&entry.trace_id);
         let header_style = if entry.role == "you" {
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
         } else if entry.role == "approval" {
@@ -1085,10 +1221,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
         };
 
-        let label = match (&entry.model, entry.role) {
-            (Some(m), "jarvis") => format!("jarvis [{m} | {short_trace}]> "),
-            _ => format!("{} [{short_trace}]> ", entry.role),
-        };
+        let label = format_entry_label(entry);
         let body = entry.display_text();
         let suffix = if !entry.is_final { " ..." } else { "" };
 
@@ -1171,7 +1304,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let input_title = if let Some(note) = &app.status_note {
         format!(" Input ({note}) ")
     } else {
-        " Enter: send | Ctrl+H / /handsfree | Ctrl+R / /ptt | Ctrl+S / /stop | Ctrl+C / /quit "
+        " Enter: send | /clip /win /ocr /ctx | Ctrl+H /handsfree | Ctrl+R /ptt | Ctrl+S /stop | /quit "
             .to_string()
     };
     let input_widget = Paragraph::new(format!("> {}", app.input))
@@ -1274,5 +1407,34 @@ mod tests {
         assert_eq!(app.entries[0].role, "you");
         assert_eq!(app.entries[1].role, "jarvis");
         assert_eq!(app.trace_to_idx.get("agent:trace-fast"), Some(&1));
+    }
+
+    #[test]
+    fn user_context_badge_renders_discreetly_and_capture_cancel_discards_stale() {
+        let mut app = TuiApp::new();
+        app.push_user_message_with_badge(
+            "019af000-0000-7000-8000-000012345678".to_string(),
+            "Resuma".to_string(),
+            Some("ctx:clip,win".to_string()),
+        );
+        assert_eq!(
+            format_entry_label(&app.entries[0]),
+            "you [12345678 | ctx:clip,win]> "
+        );
+        assert_eq!(app.entries[0].display_text(), "Resuma");
+
+        app.push_user_message("019af000-0000-7000-8000-0000abcdef01".to_string(), "Oi".to_string());
+        assert_eq!(format_entry_label(&app.entries[1]), "you [abcdef01]> ");
+
+        let seq1 = app.begin_context_capture();
+        assert!(app.capturing_context);
+        app.cancel_context_capture();
+        assert!(!app.capturing_context);
+        assert!(!app.accept_context_capture(seq1));
+
+        let seq2 = app.begin_context_capture();
+        assert!(!app.accept_context_capture(seq1));
+        assert!(app.accept_context_capture(seq2));
+        assert!(!app.capturing_context);
     }
 }

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::context::HostContext;
+
 pub const SUBJECT_INPUT_TEXT: &str = "jarvis.input.text";
 pub const SUBJECT_AGENT_RESPONSE: &str = "jarvis.agent.response";
 pub const SUBJECT_AGENT_CONFIRM: &str = "jarvis.agent.confirm";
@@ -31,10 +33,26 @@ pub struct Envelope {
     pub payload: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTextPayload {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<HostContext>,
+}
+
 impl Envelope {
     pub fn new_input_text(text: &str) -> Self {
+        Self::new_input_text_with_context(text, None)
+    }
+
+    pub fn new_input_text_with_context(text: &str, context: Option<HostContext>) -> Self {
         let mut payload = Map::new();
         payload.insert("text".to_string(), Value::String(text.to_string()));
+        if let Some(ctx) = context {
+            if let Ok(value) = serde_json::to_value(ctx) {
+                payload.insert("context".to_string(), value);
+            }
+        }
         Self {
             trace_id: Uuid::now_v7().to_string(),
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -360,6 +378,35 @@ pub fn parse_agent_confirm(bytes: &[u8]) -> Result<ConfirmRequest, String> {
         timeout_sec,
         summary,
     })
+}
+
+#[allow(dead_code)]
+pub fn parse_input_text(bytes: &[u8]) -> Result<(Envelope, InputTextPayload), String> {
+    let env: Envelope = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid input.text JSON: {err}"))?;
+
+    let text = env
+        .payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "input.text missing non-empty payload.text".to_string())?
+        .to_string();
+
+    let context = match env.payload.get("context") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let ctx: HostContext = serde_json::from_value(value.clone())
+                .map_err(|err| format!("input.text invalid payload.context: {err}"))?;
+            if ctx.sources.is_empty() {
+                return Err("input.text payload.context.sources must not be empty".to_string());
+            }
+            Some(ctx)
+        }
+    };
+
+    Ok((env, InputTextPayload { text, context }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,5 +799,59 @@ mod tests {
             "payload": {"target_trace_id": "", "reason": "barge_in"}
         }"#;
         assert!(parse_agent_cancel(bad_cancel).is_err());
+    }
+
+    #[test]
+    fn input_text_round_trip_with_and_without_context() {
+        use crate::context::{ActiveWindowContext, ContextSource};
+
+        let plain = Envelope::new_input_text("oi jarvis");
+        assert!(!plain.payload.contains_key("context"));
+        let plain_bytes = serde_json::to_vec(&plain).expect("serialize plain input.text");
+        let (decoded_env, decoded_payload) =
+            parse_input_text(&plain_bytes).expect("parse plain input.text");
+        assert_eq!(decoded_env.trace_id, plain.trace_id);
+        assert_eq!(decoded_payload.text, "oi jarvis");
+        assert!(decoded_payload.context.is_none());
+
+        let ctx = HostContext {
+            sources: vec![
+                ContextSource::Clipboard,
+                ContextSource::ActiveWindow,
+                ContextSource::Ocr,
+            ],
+            clipboard: Some("panic: nil pointer".to_string()),
+            active_window: Some(ActiveWindowContext {
+                class: "kitty".to_string(),
+                title: "jarvis".to_string(),
+                workspace: Some("1".to_string()),
+            }),
+            ocr_text: Some("ERROR 500".to_string()),
+            truncated: Some(true),
+        };
+        let with_ctx = Envelope::new_input_text_with_context("Explique", Some(ctx.clone()));
+        let ctx_bytes = serde_json::to_vec(&with_ctx).expect("serialize input.text with context");
+        let (_, parsed_ctx_payload) =
+            parse_input_text(&ctx_bytes).expect("parse input.text with context");
+        assert_eq!(parsed_ctx_payload.text, "Explique");
+        assert_eq!(parsed_ctx_payload.context, Some(ctx));
+
+        let invalid_ctx = br#"{
+            "trace_id": "t3",
+            "timestamp": "2026-12-26T01:00:00Z",
+            "source": "edge-rust/cli",
+            "priority": "normal",
+            "payload": {"text": "oi", "context": {"sources": []}}
+        }"#;
+        assert!(parse_input_text(invalid_ctx).is_err());
+
+        let unknown_ctx_field = br#"{
+            "trace_id": "t4",
+            "timestamp": "2026-12-26T01:00:00Z",
+            "source": "edge-rust/cli",
+            "priority": "normal",
+            "payload": {"text": "oi", "context": {"sources": ["clipboard"], "extra": 1}}
+        }"#;
+        assert!(parse_input_text(unknown_ctx_field).is_err());
     }
 }
