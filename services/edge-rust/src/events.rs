@@ -65,7 +65,10 @@ impl Envelope {
     pub fn new_state_heartbeat(status: &str, uptime_sec: u64, mode: &str) -> Self {
         let mut payload = Map::new();
         payload.insert("status".to_string(), Value::String(status.to_string()));
-        payload.insert("service".to_string(), Value::String("edge-rust".to_string()));
+        payload.insert(
+            "service".to_string(),
+            Value::String("edge-rust".to_string()),
+        );
         payload.insert("uptime_sec".to_string(), Value::from(uptime_sec));
         payload.insert("mode".to_string(), Value::String(mode.to_string()));
         Self {
@@ -222,8 +225,8 @@ pub struct AudioWakeEvent {
 
 #[allow(dead_code)]
 pub fn parse_audio_wake(bytes: &[u8]) -> Result<AudioWakeEvent, String> {
-    let env: Envelope = serde_json::from_slice(bytes)
-        .map_err(|err| format!("invalid audio.wake JSON: {err}"))?;
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid audio.wake JSON: {err}"))?;
 
     let keyword = env
         .payload
@@ -269,8 +272,8 @@ pub struct AgentCancelEvent {
 
 #[allow(dead_code)]
 pub fn parse_agent_cancel(bytes: &[u8]) -> Result<AgentCancelEvent, String> {
-    let env: Envelope = serde_json::from_slice(bytes)
-        .map_err(|err| format!("invalid agent.cancel JSON: {err}"))?;
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid agent.cancel JSON: {err}"))?;
 
     let target_trace_id = env
         .payload
@@ -382,8 +385,8 @@ pub fn parse_agent_confirm(bytes: &[u8]) -> Result<ConfirmRequest, String> {
 
 #[allow(dead_code)]
 pub fn parse_input_text(bytes: &[u8]) -> Result<(Envelope, InputTextPayload), String> {
-    let env: Envelope = serde_json::from_slice(bytes)
-        .map_err(|err| format!("invalid input.text JSON: {err}"))?;
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid input.text JSON: {err}"))?;
 
     let text = env
         .payload
@@ -567,7 +570,10 @@ pub fn parse_sys_state(subject: &str, bytes: &[u8]) -> Result<SysStateEvent, Str
     let env: Envelope =
         serde_json::from_slice(bytes).map_err(|err| format!("invalid sys.state JSON: {err}"))?;
 
-    let subject_svc = subject.strip_prefix("jarvis.sys.state.").unwrap_or("").trim();
+    let subject_svc = subject
+        .strip_prefix("jarvis.sys.state.")
+        .unwrap_or("")
+        .trim();
     let service = env
         .payload
         .get("service")
@@ -578,7 +584,11 @@ pub fn parse_sys_state(subject: &str, bytes: &[u8]) -> Result<SysStateEvent, Str
             if !subject_svc.is_empty() {
                 subject_svc.to_string()
             } else {
-                env.source.split('/').next().unwrap_or("unknown").to_string()
+                env.source
+                    .split('/')
+                    .next()
+                    .unwrap_or("unknown")
+                    .to_string()
             }
         });
 
@@ -775,8 +785,7 @@ mod tests {
             Some("approved via TUI"),
         );
         let serialized = serde_json::to_vec(&reply).expect("serialize reply");
-        let round_trip: Envelope =
-            serde_json::from_slice(&serialized).expect("deserialize reply");
+        let round_trip: Envelope = serde_json::from_slice(&serialized).expect("deserialize reply");
         assert_eq!(round_trip.trace_id, req.trace_id);
         assert_eq!(round_trip.priority, Priority::High);
         assert_eq!(
@@ -811,7 +820,8 @@ mod tests {
             WakeEngineKind::Ort,
         );
         let nan_bytes = serde_json::to_vec(&nan_wake).expect("serialize nan wake");
-        let parsed_nan = parse_audio_wake(&nan_bytes).expect("NaN confidence must normalize to 0.0");
+        let parsed_nan =
+            parse_audio_wake(&nan_bytes).expect("NaN confidence must normalize to 0.0");
         assert_eq!(parsed_nan.confidence, 0.0);
 
         let bad_wake = br#"{

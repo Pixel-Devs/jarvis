@@ -338,10 +338,7 @@ impl RecordingSession {
                 &config,
                 move |data: &[u16], _| {
                     if let Ok(mut guard) = buf_clone.lock() {
-                        guard.extend(
-                            data.iter()
-                                .map(|&s| (s as f32 - 32768.0) / 32768.0),
-                        );
+                        guard.extend(data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0));
                     }
                 },
                 err_fn,

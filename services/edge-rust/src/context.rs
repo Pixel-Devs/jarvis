@@ -271,14 +271,18 @@ fn run_command_with_timeout(
         Some(p) => p,
         None => {
             kill_process_group(&mut child);
-            return Err(CmdError::Failed(format!("{program} stdout pipe unavailable")));
+            return Err(CmdError::Failed(format!(
+                "{program} stdout pipe unavailable"
+            )));
         }
     };
     let stderr_pipe = match child.stderr.take() {
         Some(p) => p,
         None => {
             kill_process_group(&mut child);
-            return Err(CmdError::Failed(format!("{program} stderr pipe unavailable")));
+            return Err(CmdError::Failed(format!(
+                "{program} stderr pipe unavailable"
+            )));
         }
     };
 
@@ -354,7 +358,9 @@ fn run_command_with_timeout(
                 if let Some(rx) = writer_rx {
                     let _ = rx.recv_timeout(THREAD_JOIN_GRACE);
                 }
-                return Err(CmdError::Failed(format!("failed waiting on {program}: {err}")));
+                return Err(CmdError::Failed(format!(
+                    "failed waiting on {program}: {err}"
+                )));
             }
         }
     };
@@ -550,7 +556,10 @@ impl ContextProvider for HostContextProvider {
             Err(CmdError::NotFound) => {}
             Err(CmdError::Cancelled) => return Err("context capture cancelled".to_string()),
             Err(CmdError::Timeout(dur)) => {
-                return Err(format!("clipboard capture timed out after {}s", dur.as_secs()));
+                return Err(format!(
+                    "clipboard capture timed out after {}s",
+                    dur.as_secs()
+                ));
             }
             Err(CmdError::Failed(msg)) => {
                 return Err(format!(
@@ -658,7 +667,10 @@ impl ContextProvider for HostContextProvider {
             Err(CmdError::NotFound) => {}
             Err(CmdError::Cancelled) => return Err("context capture cancelled".to_string()),
             Err(CmdError::Timeout(dur)) => {
-                return Err(format!("active window capture timed out after {}s", dur.as_secs()));
+                return Err(format!(
+                    "active window capture timed out after {}s",
+                    dur.as_secs()
+                ));
             }
             Err(CmdError::Failed(msg)) => {
                 hypr_err = Some(sanitize_error_detail(&msg));
@@ -699,13 +711,16 @@ impl ContextProvider for HostContextProvider {
                     if !stderr.is_empty() {
                         format!("xdotool: {stderr}")
                     } else {
-                        hypr_err.unwrap_or_else(|| "xdotool exited with non-zero status".to_string())
+                        hypr_err
+                            .unwrap_or_else(|| "xdotool exited with non-zero status".to_string())
                     }
                 ))
             }
             Err(CmdError::NotFound) => {
                 if let Some(err) = hypr_err {
-                    Err(format!("active window unavailable ({err}; xdotool not found)"))
+                    Err(format!(
+                        "active window unavailable ({err}; xdotool not found)"
+                    ))
                 } else {
                     Err(
                         "active window unavailable: install hyprctl (Hyprland) or xdotool (X11)"
@@ -757,7 +772,10 @@ impl ContextProvider for HostContextProvider {
                 format!("OCR region selection timed out after {}s", dur.as_secs())
             }
             CmdError::Failed(msg) => {
-                format!("OCR region selection failed: {}", sanitize_error_detail(&msg))
+                format!(
+                    "OCR region selection failed: {}",
+                    sanitize_error_detail(&msg)
+                )
             }
         })?;
 
@@ -1086,7 +1104,10 @@ mod tests {
             parse_slurp_geometry("-500,200 300x400\n").unwrap(),
             "-500,200 300x400"
         );
-        assert_eq!(parse_slurp_geometry("0,-10 100x50").unwrap(), "0,-10 100x50");
+        assert_eq!(
+            parse_slurp_geometry("0,-10 100x50").unwrap(),
+            "0,-10 100x50"
+        );
         assert!(parse_slurp_geometry("").is_err());
         assert!(parse_slurp_geometry("-badflag").is_err());
         assert!(parse_slurp_geometry("10,20 0x50").is_err());
@@ -1338,9 +1359,17 @@ mod tests {
     #[test]
     fn helpers_cover_clipboard_and_tessdata_classifiers() {
         assert!(is_empty_clipboard_stderr("Selection clipboard is empty"));
-        assert!(is_non_text_clipboard_stderr("No suitable type of content copied"));
-        assert!(is_wayland_unavailable_stderr("Failed to connect to Wayland display"));
-        assert!(is_missing_tessdata_stderr("Error opening data file /usr/share/tessdata/por.traineddata"));
-        assert!(!is_missing_tessdata_stderr("Error in pixReadMemPng: corrupt file"));
+        assert!(is_non_text_clipboard_stderr(
+            "No suitable type of content copied"
+        ));
+        assert!(is_wayland_unavailable_stderr(
+            "Failed to connect to Wayland display"
+        ));
+        assert!(is_missing_tessdata_stderr(
+            "Error opening data file /usr/share/tessdata/por.traineddata"
+        ));
+        assert!(!is_missing_tessdata_stderr(
+            "Error in pixReadMemPng: corrupt file"
+        ));
     }
 }

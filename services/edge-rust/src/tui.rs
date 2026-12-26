@@ -876,12 +876,7 @@ async fn resolve_pending_confirm(
         return Ok(());
     };
 
-    let env = Envelope::new_confirm_reply(
-        &req.trace_id,
-        &req.confirm_id,
-        decision,
-        Some(reason),
-    );
+    let env = Envelope::new_confirm_reply(&req.trace_id, &req.confirm_id, decision, Some(reason));
     let payload = serde_json::to_vec(&env).map_err(|e| format!("serialize confirm reply: {e}"))?;
 
     client
@@ -1048,7 +1043,8 @@ async fn submit_prompt(
     text: &str,
 ) -> Result<(), String> {
     app.cancel_context_capture();
-    let _ = submit_prompt_with_context(client, app, handsfree_proc, audio_player, text, None).await?;
+    let _ =
+        submit_prompt_with_context(client, app, handsfree_proc, audio_player, text, None).await?;
     Ok(())
 }
 
@@ -1231,7 +1227,10 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         Span::styled("ml-python:", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(ml_lbl, Style::default().fg(ml_col)),
         Span::raw(" | "),
-        Span::styled("integrations-ts:", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "integrations-ts:",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         Span::styled(int_lbl, Style::default().fg(int_col)),
         Span::raw(" | "),
         Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
@@ -1244,20 +1243,29 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         )),
     ]);
 
-    let status_widget = Paragraph::new(status_line)
-        .block(Block::default().borders(Borders::ALL).title(" Jarvis V1.5 Status "));
+    let status_widget = Paragraph::new(status_line).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Jarvis V1.5 Status "),
+    );
     f.render_widget(status_widget, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
     for entry in &app.entries {
         let header_style = if entry.role == "you" {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
         } else if entry.role == "approval" {
-            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
         } else if entry.error.is_some() {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
         };
 
         let label = format_entry_label(entry);
@@ -1281,7 +1289,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         Span::raw(" Conversation "),
         Span::styled(
             activity.label(),
-            Style::default().fg(activity.color()).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(activity.color())
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
     ]);
@@ -1307,7 +1317,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
             Line::from(vec![
                 Span::styled(
                     format!(" Tool: {} ({}) ", req.tool, req.access),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!("| trace={short_trace} | expires in {remaining}s")),
             ]),
@@ -1316,7 +1328,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
             Line::from(vec![
                 Span::styled(
                     " [y] or /approve ",
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("to allow   |   "),
                 Span::styled(
@@ -1395,7 +1409,10 @@ mod tests {
             true,
         );
 
-        assert!(app.entries.is_empty(), "cancelled trace chunk must be ignored");
+        assert!(
+            app.entries.is_empty(),
+            "cancelled trace chunk must be ignored"
+        );
         assert_eq!(app.activity, ActivityState::Recording);
 
         // Even an uncancelled non-active trace must not clobber active Recording state.
@@ -1461,7 +1478,10 @@ mod tests {
         );
         assert_eq!(app.entries[0].display_text(), "Resuma");
 
-        app.push_user_message("019af000-0000-7000-8000-0000abcdef01".to_string(), "Oi".to_string());
+        app.push_user_message(
+            "019af000-0000-7000-8000-0000abcdef01".to_string(),
+            "Oi".to_string(),
+        );
         assert_eq!(format_entry_label(&app.entries[1]), "you [abcdef01]> ");
 
         let (seq1, flag1) = app.begin_context_capture();

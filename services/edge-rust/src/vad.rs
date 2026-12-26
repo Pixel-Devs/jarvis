@@ -116,14 +116,8 @@ impl VadEngine for EnergyVad {
 }
 
 enum SileroSchema {
-    V5 {
-        state: Vec<f32>,
-        context: Vec<f32>,
-    },
-    V4 {
-        h: Vec<f32>,
-        c: Vec<f32>,
-    },
+    V5 { state: Vec<f32>, context: Vec<f32> },
+    V4 { h: Vec<f32>, c: Vec<f32> },
 }
 
 pub struct OrtSileroVad {

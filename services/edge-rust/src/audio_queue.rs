@@ -15,8 +15,14 @@ const FETCH_AUDIO_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum AudioCmd {
     ActivateTrace(String),
-    Enqueue { trace_id: String, meta: AudioPlayMeta },
-    MarkFinalSeq { trace_id: String, final_seq: u64 },
+    Enqueue {
+        trace_id: String,
+        meta: AudioPlayMeta,
+    },
+    MarkFinalSeq {
+        trace_id: String,
+        final_seq: u64,
+    },
     StopIfTrace(String),
     StopAll,
 }
@@ -73,9 +79,10 @@ impl AudioPlayerHandle {
     }
 
     pub fn mark_final_seq(&self, trace_id: String, final_seq: u64) {
-        let _ = self
-            .cmd_tx
-            .send(AudioCmd::MarkFinalSeq { trace_id, final_seq });
+        let _ = self.cmd_tx.send(AudioCmd::MarkFinalSeq {
+            trace_id,
+            final_seq,
+        });
     }
 
     pub fn stop(&self) {
@@ -100,7 +107,9 @@ impl AudioPlayerHandle {
         if matched {
             self.abort_current_playback();
         }
-        let _ = self.cmd_tx.send(AudioCmd::StopIfTrace(trace_id.to_string()));
+        let _ = self
+            .cmd_tx
+            .send(AudioCmd::StopIfTrace(trace_id.to_string()));
     }
 
     pub fn active_trace_id(&self) -> Option<String> {
@@ -526,9 +535,15 @@ mod tests {
 
         // StopIfTrace only aborts matching trace, never a newer active trace.
         q.apply(AudioCmd::ActivateTrace("trace-3".to_string()), None);
-        assert!(!q.apply(AudioCmd::StopIfTrace("trace-2".to_string()), Some("trace-3")));
+        assert!(!q.apply(
+            AudioCmd::StopIfTrace("trace-2".to_string()),
+            Some("trace-3")
+        ));
         assert_eq!(q.active_trace.as_deref(), Some("trace-3"));
-        assert!(q.apply(AudioCmd::StopIfTrace("trace-3".to_string()), Some("trace-3")));
+        assert!(q.apply(
+            AudioCmd::StopIfTrace("trace-3".to_string()),
+            Some("trace-3")
+        ));
         assert_eq!(q.active_trace, None);
 
         // StopAll aborts playing trace and ignores subsequent stale enqueues.

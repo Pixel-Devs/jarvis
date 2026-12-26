@@ -6,7 +6,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tonic_build::configure()
         .build_server(false)
-        .compile_protos(&["../../contracts/proto/audio.proto"], &["../../contracts/proto"])?;
+        .compile_protos(
+            &["../../contracts/proto/audio.proto"],
+            &["../../contracts/proto"],
+        )?;
 
     println!("cargo:rerun-if-changed=../../contracts/proto/audio.proto");
     Ok(())

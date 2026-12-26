@@ -16,9 +16,9 @@ const (
 )
 
 var forbiddenDirectLLMHosts = map[string]struct{}{
-	"api.openai.com":                     {},
-	"generativelanguage.googleapis.com":  {},
-	"api.anthropic.com":                  {},
+	"api.openai.com":                    {},
+	"generativelanguage.googleapis.com": {},
+	"api.anthropic.com":                 {},
 }
 
 // Config holds runtime settings for the core-go daemon.

@@ -154,10 +154,10 @@ func (c *Client) Chat(ctx context.Context, traceID string, req ChatRequest) (Cha
 }
 
 type chatStreamChunk struct {
-	ID      string              `json:"id"`
-	Model   string              `json:"model"`
-	Choices []chatStreamChoice  `json:"choices"`
-	Usage   *Usage              `json:"usage,omitempty"`
+	ID      string             `json:"id"`
+	Model   string             `json:"model"`
+	Choices []chatStreamChoice `json:"choices"`
+	Usage   *Usage             `json:"usage,omitempty"`
 }
 
 type chatStreamChoice struct {

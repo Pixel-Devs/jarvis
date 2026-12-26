@@ -654,7 +654,7 @@ func (s *shuffledTools) ListTools() []any {
 	return []any{a, b, c}
 }
 
-func (s *shuffledTools) Classify(_ string) ToolAccess                 { return ToolReadOnly }
+func (s *shuffledTools) Classify(_ string) ToolAccess                              { return ToolReadOnly }
 func (s *shuffledTools) Execute(_ context.Context, _, _, _ string) (string, error) { return "ok", nil }
 
 func TestOrchestrator_AccumulatesCachedTokensHitRatioAndTTFT(t *testing.T) {

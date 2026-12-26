@@ -21,7 +21,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use audio::{play_pcm_i16, play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE};
+use audio::{
+    play_pcm_i16, play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE,
+};
 use audio_queue::AudioPlayerHandle;
 use context::{
     collect_host_context, max_context_field_bytes_from_env, parse_context_command,
@@ -101,7 +103,9 @@ where
             }
             "--handsfree" => {
                 if !sources.is_empty() {
-                    return Err("--clip/--win/--ocr cannot be combined with --handsfree".to_string());
+                    return Err(
+                        "--clip/--win/--ocr cannot be combined with --handsfree".to_string()
+                    );
                 }
                 fixed_mode = Some(("--handsfree", CliMode::HandsFree));
             }
@@ -650,13 +654,9 @@ async fn run_push_to_talk_with_trace(
         return Err("no audio captured".to_string());
     }
 
-    let transcript = grpc_client::transcribe_pcm(
-        grpc_url,
-        &trace_id,
-        pcm_bytes,
-        TARGET_SAMPLE_RATE as i32,
-    )
-    .await?;
+    let transcript =
+        grpc_client::transcribe_pcm(grpc_url, &trace_id, pcm_bytes, TARGET_SAMPLE_RATE as i32)
+            .await?;
 
     if transcript.text.trim().is_empty() {
         return Err(format!("STT returned empty transcript (trace={trace_id})"));
@@ -778,7 +778,9 @@ async fn main() -> ExitCode {
         CliMode::Help => "help",
     };
 
-    if let Ok(state_bytes) = serde_json::to_vec(&Envelope::new_state_heartbeat("ready", 0, mode_label)) {
+    if let Ok(state_bytes) =
+        serde_json::to_vec(&Envelope::new_state_heartbeat("ready", 0, mode_label))
+    {
         let _ = client
             .publish(SUBJECT_SYS_STATE_EDGE, state_bytes.into())
             .await;
@@ -793,8 +795,12 @@ async fn main() -> ExitCode {
         loop {
             interval.tick().await;
             let uptime = started_at.elapsed().as_secs();
-            if let Ok(bytes) = serde_json::to_vec(&Envelope::new_state_heartbeat("ready", uptime, &hb_mode)) {
-                let _ = hb_client.publish(SUBJECT_SYS_STATE_EDGE, bytes.into()).await;
+            if let Ok(bytes) =
+                serde_json::to_vec(&Envelope::new_state_heartbeat("ready", uptime, &hb_mode))
+            {
+                let _ = hb_client
+                    .publish(SUBJECT_SYS_STATE_EDGE, bytes.into())
+                    .await;
             }
         }
     });
@@ -805,7 +811,15 @@ async fn main() -> ExitCode {
             drop(resp_sub);
             let audio_rx = audio_tx.subscribe();
             let audio_player = AudioPlayerHandle::spawn(grpc_url.clone(), playback_enabled);
-            match tui::run_tui(client.clone(), grpc_url, playback_enabled, audio_rx, audio_player).await {
+            match tui::run_tui(
+                client.clone(),
+                grpc_url,
+                playback_enabled,
+                audio_rx,
+                audio_player,
+            )
+            .await
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("tui error: {err}");
@@ -1093,10 +1107,13 @@ mod tests {
 
     #[test]
     fn parse_args_supports_context_flags_and_rejects_invalid_combinations() {
-        assert_eq!(parse_args_from(["--once", "hello"]).unwrap(), CliMode::Once {
-            prompt: "hello".to_string(),
-            sources: vec![],
-        });
+        assert_eq!(
+            parse_args_from(["--once", "hello"]).unwrap(),
+            CliMode::Once {
+                prompt: "hello".to_string(),
+                sources: vec![],
+            }
+        );
 
         assert_eq!(
             parse_args_from(["--clip", "--win", "--once", "Resuma", "isto"]).unwrap(),
@@ -1130,7 +1147,10 @@ mod tests {
             }
         );
 
-        assert_eq!(parse_args_from::<[&str; 0], &str>([]).unwrap(), CliMode::Interactive);
+        assert_eq!(
+            parse_args_from::<[&str; 0], &str>([]).unwrap(),
+            CliMode::Interactive
+        );
         assert_eq!(parse_args_from(["--help"]).unwrap(), CliMode::Help);
         assert_eq!(parse_args_from(["-h"]).unwrap(), CliMode::Help);
 

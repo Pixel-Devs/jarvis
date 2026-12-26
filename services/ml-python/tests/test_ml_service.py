@@ -181,7 +181,9 @@ def test_tts_dispatcher_preserves_seq_order_and_no_pcm_in_nats():
         )
 
         await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "First.", seq=0, is_final=False))
-        await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "Second.", seq=1, is_final=False))
+        await dispatcher.enqueue(
+            AgentResponseChunk("trace-seq-1", "Second.", seq=1, is_final=False)
+        )
         await dispatcher.enqueue(AgentResponseChunk("trace-seq-1", "", seq=2, is_final=True))
         await dispatcher.wait_idle()
 
