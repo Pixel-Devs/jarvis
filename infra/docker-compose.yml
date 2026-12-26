@@ -99,6 +99,9 @@ services:
       - JARVIS_MODE=${JARVIS_MODE:-read_only} # Trava segura por padrão; use read_write no .env para habilitar Approval Gates
       - CONFIRM_TIMEOUT_SEC=${CONFIRM_TIMEOUT_SEC:-30}
       - MAX_TOOL_ITERATIONS=6   # Circuit Breaker por trace_id
+      - TZ=${TZ:-UTC}
+      - FOCUS_SCHEDULE=${FOCUS_SCHEDULE:-}
+      - DIGEST_MODEL=${DIGEST_MODEL:-jarvis-local}
       - MCP_DOCS_BIN=/usr/local/bin/jarvis-mcp-docs
       - MCP_DOCS_ROOT=/data/docs
       - MCP_INTEGRATIONS_URL=http://integrations-ts:3001/sse

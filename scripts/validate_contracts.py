@@ -30,9 +30,13 @@ REQUIRED_DEFS = [
     "ActiveWindowContext",
     "HostContext",
     "InputTextPayload",
+    "EventsInPayload",
+    "SysFocusPayload",
+    "DigestItem",
+    "AgentDigestPayload",
 ]
 
-STRICT_DEFS = ["Usage", "HostContext", "ActiveWindowContext"]
+STRICT_DEFS = ["Usage", "HostContext", "ActiveWindowContext", "DigestItem"]
 NON_DATA_KEYS = {"const", "default", "enum", "examples"}
 
 
@@ -381,6 +385,316 @@ def validate_events_schema() -> None:
         {"target_trace_id": "", "reason": "timeout"},
         False,
         "agent cancel invalid target and reason",
+    )
+
+    validate_sub(
+        "SysStatePayload",
+        {
+            "status": "ready",
+            "service": "core-go",
+            "uptime_sec": 10,
+            "focus_mode": True,
+            "focus_reason": "manual",
+            "pending_digest_count": 3,
+        },
+        True,
+        "valid sys state with focus fields",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "core-go", "uptime_sec": 10, "pending_digest_count": -1},
+        False,
+        "sys state negative pending_digest_count",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "core-go", "uptime_sec": 10, "pending_digest_count": 0, "focus_reason": ""},
+        True,
+        "valid sys state with zero pending_digest_count",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "core-go", "uptime_sec": 10, "pending_digest_count": True},
+        False,
+        "sys state bool pending_digest_count",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "core-go", "uptime_sec": 10, "focus_reason": 123},
+        False,
+        "sys state non-string focus_reason",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "core-go", "uptime_sec": 10, "focus_mode": "yes"},
+        False,
+        "sys state non-boolean focus_mode",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {
+            "app": "gmail",
+            "event_type": "email.received",
+            "title": "Invoice ready",
+            "body": "Your monthly invoice is available.",
+            "sender": "billing@example.com",
+            "priority": "urgent",
+            "metadata": {"thread_id": "abc"},
+        },
+        True,
+        "valid events in payload",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {
+            "app": "gmail",
+            "event_type": "email.received",
+            "title": "Bad priority",
+            "body": "x",
+            "priority": "critical",
+        },
+        False,
+        "events in invalid priority",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "event_type": "email.received", "title": "Ping", "body": "", "priority": "low"},
+        True,
+        "events in empty body allowed",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "", "event_type": "email.received", "title": "Ping", "body": "", "priority": "low"},
+        False,
+        "events in empty app",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "event_type": "", "title": "Ping", "body": "", "priority": "low"},
+        False,
+        "events in empty event_type",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "event_type": "email.received", "title": "", "body": "", "priority": "low"},
+        False,
+        "events in empty title",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "event_type": "email.received", "title": "Bad", "body": "", "priority": "low", "sender": None},
+        False,
+        "events in null sender",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "event_type": "email.received", "title": "Bad", "body": "", "priority": "low", "metadata": "bad"},
+        False,
+        "events in non-object metadata",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "gmail", "title": "Missing event_type", "body": "x", "priority": "normal"},
+        False,
+        "events in missing event_type",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "reason": "deep work", "duration_min": 30},
+        True,
+        "valid sys focus set",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "toggle", "mode": "manual"},
+        True,
+        "valid sys focus toggle",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "digest", "mode": "manual"},
+        True,
+        "valid sys focus digest",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "mode": "manual"},
+        False,
+        "sys focus set missing enabled",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "toggle", "mode": "schedule"},
+        False,
+        "sys focus invalid mode",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": 0},
+        True,
+        "sys focus zero duration_min allowed",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": 10080},
+        True,
+        "sys focus max duration_min allowed",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": 10081},
+        False,
+        "sys focus duration_min above max",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": 1.5},
+        False,
+        "sys focus float duration_min",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": True},
+        False,
+        "sys focus bool duration_min",
+    )
+    validate_sub(
+        "SysFocusPayload",
+        {"action": "set", "enabled": True, "mode": "manual", "duration_min": -5},
+        False,
+        "sys focus negative duration_min",
+    )
+    validate_sub(
+        "DigestItem",
+        {"app": "", "title": "Ping", "priority": "high", "timestamp": "2026-12-26T17:00:00Z"},
+        False,
+        "digest item empty app",
+    )
+    validate_sub(
+        "DigestItem",
+        {"app": "whatsapp", "title": "", "priority": "high", "timestamp": "2026-12-26T17:00:00Z"},
+        False,
+        "digest item empty title",
+    )
+    validate_sub(
+        "DigestItem",
+        {"app": "whatsapp", "title": "Ping", "priority": "critical", "timestamp": "2026-12-26T17:00:00Z"},
+        False,
+        "digest item invalid priority",
+    )
+    validate_sub(
+        "DigestItem",
+        {
+            "app": "whatsapp",
+            "title": "Ping",
+            "priority": "high",
+            "timestamp": "2026-12-26T17:00:00Z",
+        },
+        True,
+        "valid digest item",
+    )
+    validate_sub(
+        "DigestItem",
+        {
+            "app": "whatsapp",
+            "title": "Ping",
+            "priority": "high",
+            "timestamp": "not-a-date",
+        },
+        False,
+        "digest item invalid timestamp",
+    )
+    validate_sub(
+        "DigestItem",
+        {
+            "app": "whatsapp",
+            "title": "Ping",
+            "priority": "high",
+            "timestamp": "2026-12-26T17:00:00Z",
+            "extra": 1,
+        },
+        False,
+        "digest item extra field forbidden",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {
+            "kind": "digest",
+            "count": 1,
+            "summary": "- whatsapp [high]: Ping",
+            "items": [
+                {
+                    "app": "whatsapp",
+                    "title": "Ping",
+                    "priority": "high",
+                    "timestamp": "2026-12-26T17:00:00Z",
+                }
+            ],
+            "model": "jarvis-local",
+        },
+        True,
+        "valid agent digest payload",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {
+            "kind": "alert",
+            "count": 1,
+            "summary": "x",
+            "items": [],
+            "model": "deterministic-fallback",
+        },
+        False,
+        "agent digest invalid kind",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {
+            "kind": "urgent_alert",
+            "count": 1,
+            "summary": "Alerta",
+            "items": [
+                {
+                    "app": "n8n",
+                    "title": "Falha",
+                    "priority": "urgent",
+                    "timestamp": "2026-12-26T17:00:00Z",
+                }
+            ],
+            "model": "deterministic-fallback",
+        },
+        True,
+        "valid urgent alert payload",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {"kind": "digest", "count": -1, "summary": "x", "items": [], "model": "jarvis-local"},
+        False,
+        "agent digest negative count",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {"kind": "digest", "count": True, "summary": "x", "items": [], "model": "jarvis-local"},
+        False,
+        "agent digest bool count",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {"kind": "digest", "count": 0, "summary": "x", "items": [], "model": ""},
+        False,
+        "agent digest empty model",
+    )
+    validate_sub(
+        "AgentDigestPayload",
+        {
+            "kind": "urgent_alert",
+            "count": 1,
+            "summary": "",
+            "items": [],
+            "model": "deterministic-fallback",
+        },
+        False,
+        "agent digest empty summary",
     )
 
     print("events.schema.json Draft 2020-12 check & fixtures OK")
