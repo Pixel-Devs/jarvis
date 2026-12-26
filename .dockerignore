@@ -8,3 +8,7 @@
 .ruff_cache/
 docs/ai-memory/
 .agents/
+**/node_modules/
+**/.pnpm-store/
+.cache/
+notes/

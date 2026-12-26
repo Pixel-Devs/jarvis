@@ -483,7 +483,10 @@ mod tests {
             assert!(proc.process_frame(&speech, false).is_empty());
         }
         let wake_acts = proc.process_frame(&speech, false);
-        assert!(matches!(wake_acts.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+        assert!(matches!(
+            wake_acts.as_slice(),
+            [HandsFreeAction::WakeDetected { .. }]
+        ));
 
         // Silence should endpoint promptly and emit UtteranceReady instead of discarding.
         let mut ready = false;
@@ -543,12 +546,18 @@ mod tests {
         let mut discarded = false;
         for _ in 0..(NO_SPEECH_TIMEOUT_FRAMES + suppress + 2) {
             let acts = proc.process_frame(&silence, false);
-            if matches!(acts.as_slice(), [HandsFreeAction::UtteranceDiscarded { .. }]) {
+            if matches!(
+                acts.as_slice(),
+                [HandsFreeAction::UtteranceDiscarded { .. }]
+            ) {
                 discarded = true;
                 break;
             }
         }
-        assert!(discarded, "expected UtteranceDiscarded when silent after Ort wake");
+        assert!(
+            discarded,
+            "expected UtteranceDiscarded when silent after Ort wake"
+        );
     }
 
     #[test]
@@ -571,7 +580,10 @@ mod tests {
         // Subsequent speech triggers normally.
         assert!(proc.process_frame(&echo, false).is_empty());
         let acts = proc.process_frame(&echo, false);
-        assert!(matches!(acts.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+        assert!(matches!(
+            acts.as_slice(),
+            [HandsFreeAction::WakeDetected { .. }]
+        ));
 
         // 2. Post-wake chime suppression ignores loud chime echo in Ort mode.
         let vad2 = Box::new(EnergyVad::new(0.015, 2, 1));
@@ -585,7 +597,10 @@ mod tests {
         let chime_echo = vec![0.1f32; VAD_FRAME_SAMPLES];
 
         let w = proc2.process_frame(&silence, false);
-        assert!(matches!(w.as_slice(), [HandsFreeAction::WakeDetected { .. }]));
+        assert!(matches!(
+            w.as_slice(),
+            [HandsFreeAction::WakeDetected { .. }]
+        ));
         // 5 frames of chime echo must be blanked without flipping saw_speech.
         for _ in 0..5 {
             assert!(proc2.process_frame(&chime_echo, false).is_empty());

@@ -231,7 +231,9 @@ pub fn create_wake_engine_from_path(
         Ok(engine) => (Box::new(engine), None),
         Err(reason) => (
             Box::new(VadFallbackWake::from_env()),
-            Some(format!("Wake word falling back to VadFallbackWake ({reason})")),
+            Some(format!(
+                "Wake word falling back to VadFallbackWake ({reason})"
+            )),
         ),
     }
 }
@@ -261,7 +263,9 @@ mod tests {
         assert!(wake.detect(&silence).is_none());
         assert!(wake.detect(&speech).is_none());
         assert!(wake.detect(&speech).is_none());
-        let conf = wake.detect(&speech).expect("expected wake trigger on 3rd frame");
+        let conf = wake
+            .detect(&speech)
+            .expect("expected wake trigger on 3rd frame");
         assert!((0.5..=1.0).contains(&conf));
 
         // Counter resets after trigger.
