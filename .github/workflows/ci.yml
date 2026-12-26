@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   infra-and-contracts:
     name: Validate Infra & Contracts
@@ -16,8 +23,11 @@ jobs:
       - name: Validate Docker Compose syntax
         run: docker compose -f infra/docker-compose.yml config --quiet
 
-      - name: Validate NATS event JSON schema
-        run: python3 -m json.tool contracts/schemas/events.schema.json > /dev/null
+      - name: Validate NATS JSON Schema (Draft 2020-12), gateway YAML & workflow YAMLs
+        run: |
+          python3 -m venv /tmp/contract-venv
+          /tmp/contract-venv/bin/pip install --quiet jsonschema==4.23.0 pyyaml==6.0.2
+          REQUIRE_JSONSCHEMA=1 /tmp/contract-venv/bin/python scripts/validate_contracts.py
 
   core-go:
     name: Go (core-go)
@@ -39,14 +49,21 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: services/core-go/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: services/core-go/go.sum
 
-      - name: Vet and test core-go
+      - name: Check formatting, vet, and test core-go with race detector
         if: steps.check.outputs.exists == 'true'
         working-directory: services/core-go
         run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
           go vet ./...
-          go test -v ./...
+          go test -race -v ./...
 
       - name: Skip core-go (not initialized yet)
         if: steps.check.outputs.exists != 'true'
@@ -75,12 +92,21 @@ jobs:
       - name: Set up Rust toolchain
         if: steps.check.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Check and test edge-rust
+      - name: Cache Rust build artifacts
+        if: steps.check.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "services/edge-rust -> target"
+
+      - name: Check formatting, clippy, and test edge-rust
         if: steps.check.outputs.exists == 'true'
         working-directory: services/edge-rust
         run: |
-          cargo check --all-targets
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
           cargo test
 
       - name: Skip edge-rust (not initialized yet)
@@ -106,6 +132,9 @@ jobs:
       - name: Set up uv
         if: steps.check.outputs.exists == 'true'
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "services/ml-python/uv.lock"
 
       - name: Sync dependencies and generate gRPC stubs
         if: steps.check.outputs.exists == 'true'
@@ -122,10 +151,12 @@ jobs:
           sed -i 's/^import audio_pb2 as audio__pb2$/from jarvis_ml.proto import audio_pb2 as audio__pb2/' \
             src/jarvis_ml/proto/audio_pb2_grpc.py
 
-      - name: Lint ml-python with ruff
+      - name: Check formatting and lint ml-python with ruff
         if: steps.check.outputs.exists == 'true'
         working-directory: services/ml-python
-        run: uv run ruff check .
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
 
       - name: Test ml-python with pytest
         if: steps.check.outputs.exists == 'true'
