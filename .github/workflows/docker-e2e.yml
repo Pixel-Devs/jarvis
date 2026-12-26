@@ -38,7 +38,7 @@ jobs:
             tag: jarvis-ci-smoke-ml:test
             export_artifact: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 20
     needs: [docker-build]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
