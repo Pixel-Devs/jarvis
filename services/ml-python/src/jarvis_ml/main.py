@@ -175,9 +175,7 @@ class TTSDispatcher:
                 self._tts.synthesize, chunk.text
             )
         except Exception:
-            self._logger.exception(
-                "tts synthesis failed", extra={"trace_id": chunk.trace_id}
-            )
+            self._logger.exception("tts synthesis failed", extra={"trace_id": chunk.trace_id})
             return
 
         if self.is_cancelled(chunk.trace_id):
