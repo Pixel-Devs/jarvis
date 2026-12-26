@@ -4,8 +4,8 @@
 **/target/
 **/.venv/
 **/__pycache__/
-.pytest_cache/
-.ruff_cache/
+**/.pytest_cache/
+**/.ruff_cache/
 docs/ai-memory/
 .agents/
 **/node_modules/

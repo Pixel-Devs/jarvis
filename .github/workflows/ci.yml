@@ -17,23 +17,37 @@ jobs:
   infra-and-contracts:
     name: Validate Infra & Contracts
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate Docker Compose syntax
         run: docker compose -f infra/docker-compose.yml config --quiet
 
+      - name: Set up uv for contract validation
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: auto
+
       - name: Validate NATS JSON Schema (Draft 2020-12), gateway YAML & workflow YAMLs
+        env:
+          REQUIRE_JSONSCHEMA: "1"
         run: |
-          python3 -m venv /tmp/contract-venv
-          /tmp/contract-venv/bin/pip install --quiet jsonschema==4.23.0 pyyaml==6.0.2
-          REQUIRE_JSONSCHEMA=1 /tmp/contract-venv/bin/python scripts/validate_contracts.py
+          uv run --no-project \
+            --with "jsonschema[format-nongpl]==4.23.0" \
+            --with "pyyaml==6.0.2" \
+            python scripts/validate_contracts.py
 
   core-go:
     name: Go (core-go)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check for core-go module
         id: check
@@ -73,8 +87,11 @@ jobs:
   edge-rust:
     name: Rust (edge-rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check for edge-rust crate
         id: check
@@ -117,8 +134,11 @@ jobs:
   ml-python:
     name: Python (ml-python)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check for ml-python project
         id: check
@@ -133,7 +153,7 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: auto
           cache-dependency-glob: "services/ml-python/uv.lock"
 
       - name: Sync dependencies and generate gRPC stubs
@@ -171,8 +191,11 @@ jobs:
   integrations-ts:
     name: TypeScript (integrations-ts)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check for integrations-ts package
         id: check
@@ -187,7 +210,7 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: "9.15.4"
 
       - name: Set up Node.js
         if: steps.check.outputs.exists == 'true'

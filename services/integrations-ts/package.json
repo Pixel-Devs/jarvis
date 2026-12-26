@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@9.15.4",
   "description": "TypeScript MCP SSE server for Jarvis V1 (sandboxed Markdown notes + NATS heartbeat)",
   "engines": {
     "node": ">=22"
