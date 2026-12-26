@@ -2,6 +2,7 @@ mod audio;
 mod audio_queue;
 mod context;
 mod events;
+mod focus;
 mod grpc_client;
 mod handsfree;
 mod tui;
@@ -30,9 +31,13 @@ use context::{
     sanitize_error_detail, ContextSource, HostContext, HostContextProvider, DEFAULT_CONTEXT_PROMPT,
 };
 use events::{
-    parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, CancelReason, Envelope,
-    WakeEngineKind, SUBJECT_AGENT_CANCEL, SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY,
-    SUBJECT_AUDIO_WAKE, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_EDGE,
+    parse_agent_digest, parse_agent_response, parse_audio_play, AgentDigestEvent, AgentReply,
+    AudioPlayMeta, CancelReason, Envelope, SysFocusPayload, WakeEngineKind, SUBJECT_AGENT_CANCEL,
+    SUBJECT_AGENT_DIGEST, SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY, SUBJECT_AUDIO_WAKE,
+    SUBJECT_INPUT_TEXT, SUBJECT_SYS_FOCUS, SUBJECT_SYS_STATE_EDGE,
+};
+use focus::{
+    format_digest_header, parse_focus_command, sanitize_digest_text, sanitize_model_label,
 };
 use handsfree::{HandsFreeAction, HandsFreeConfig, HandsFreeProcessor};
 use vad::create_vad_engine;
@@ -174,7 +179,7 @@ fn print_usage() {
     println!(
         "jarvis-edge — native host CLI, TUI and push-to-talk audio edge for Jarvis\n\n\
          USAGE:\n  \
-           jarvis-edge                Start interactive REPL (/clip /win /ocr /ctx, /ptt, /stop, /quit)\n  \
+           jarvis-edge                Start interactive REPL (/clip /win /ocr /ctx, /focus, /digest, /ptt, /stop, /quit)\n  \
            jarvis-edge --tui          Start interactive ratatui TUI with live service status\n  \
            jarvis-edge --handsfree    Start continuous hands-free voice loop (VAD/Wake/Barge-in)\n  \
            jarvis-edge --ptt          Record one push-to-talk voice command and exit\n  \
@@ -196,7 +201,9 @@ fn print_usage() {
            ORT_DYLIB_PATH             Optional path to libonnxruntime.so\n  \
            VAD_SILENCE_MS             Silence endpointing duration in ms (default: 900)\n  \
            BARGE_IN_ENABLED           Enable barge-in interruption (default: true)\n  \
-           BARGE_IN_RMS_THRESHOLD     RMS threshold for barge-in echo rejection (default: 0.045)"
+           BARGE_IN_RMS_THRESHOLD     RMS threshold for barge-in echo rejection (default: 0.045)\n  \
+           FOCUS_AUTO_DETECT          Opt-in active-window auto-focus detection in --tui (default: false)\n  \
+           FOCUS_AUTO_APPS            Comma-separated window classes for auto-focus (default: code,zed,nvim,zoom)"
     );
 }
 
@@ -227,6 +234,40 @@ pub async fn publish_audio_wake(
     Ok(())
 }
 
+pub async fn publish_sys_focus(
+    client: &async_nats::Client,
+    payload: &SysFocusPayload,
+    source: &str,
+) -> Result<(), String> {
+    let env = Envelope::new_sys_focus(payload, source);
+    let data =
+        serde_json::to_vec(&env).map_err(|e| format!("failed to serialize sys.focus: {e}"))?;
+    let publish_fut = async {
+        client
+            .publish(SUBJECT_SYS_FOCUS, data.into())
+            .await
+            .map_err(|e| format!("failed to publish {SUBJECT_SYS_FOCUS}: {e}"))?;
+        client
+            .flush()
+            .await
+            .map_err(|e| format!("failed to flush {SUBJECT_SYS_FOCUS}: {e}"))
+    };
+    tokio::time::timeout(Duration::from_secs(2), publish_fut)
+        .await
+        .map_err(|_| format!("timed out publishing {SUBJECT_SYS_FOCUS}"))?
+}
+
+fn print_digest(ev: &AgentDigestEvent) {
+    use std::io::IsTerminal;
+    let header = format_digest_header(ev);
+    let model = sanitize_model_label(&ev.model);
+    let summary = sanitize_digest_text(&ev.summary);
+    if io::stdout().is_terminal() {
+        print!("\r\x1b[2K");
+    }
+    println!("\n{header} ({model})>\n{summary}");
+}
+
 pub async fn publish_agent_cancel(
     client: &async_nats::Client,
     target_trace_id: &str,
@@ -251,6 +292,7 @@ async fn run_handsfree_loop(
     grpc_url: String,
     playback_enabled: bool,
     mut resp_sub: Subscriber,
+    mut digest_sub: Subscriber,
     mut audio_rx: broadcast::Receiver<AudioPlayEvent>,
     audio_player: AudioPlayerHandle,
 ) -> Result<(), String> {
@@ -272,6 +314,7 @@ async fn run_handsfree_loop(
     let _input_stream = ContinuousInputStream::start(frame_tx)?;
     let (stt_tx, mut stt_rx) = mpsc::unbounded_channel::<(String, Result<String, String>)>();
     let mut active_trace_id: Option<String> = None;
+    let mut digest_open = true;
 
     println!(
         "Jarvis Hands-Free active (vad={}, playback={playback_enabled}). Speak to begin; press Ctrl+C to exit.",
@@ -393,6 +436,18 @@ async fn run_handsfree_loop(
                         if !reply.text.trim().is_empty() || reply.error.is_some() {
                             print_reply(&env.trace_id, &reply);
                         }
+                    }
+                }
+            }
+            maybe_digest = digest_sub.next(), if digest_open => {
+                match maybe_digest {
+                    Some(msg) => {
+                        if let Ok(ev) = parse_agent_digest(&msg.payload) {
+                            print_digest(&ev);
+                        }
+                    }
+                    None => {
+                        digest_open = false;
                     }
                 }
             }
@@ -747,6 +802,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let digest_sub = if matches!(mode, CliMode::HandsFree | CliMode::Interactive) {
+        match client.subscribe(SUBJECT_AGENT_DIGEST).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("failed to subscribe to {SUBJECT_AGENT_DIGEST}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let quiet_stderr = matches!(mode, CliMode::Tui);
     let (audio_tx, _) = broadcast::channel::<AudioPlayEvent>(64);
@@ -835,6 +901,7 @@ async fn main() -> ExitCode {
                 grpc_url,
                 playback_enabled,
                 resp_sub,
+                digest_sub.expect("digest_sub initialized for handsfree"),
                 audio_rx,
                 audio_player,
             )
@@ -922,11 +989,13 @@ async fn main() -> ExitCode {
         }
         CliMode::Interactive => {
             println!(
-                "Jarvis Edge CLI connected to {nats_url} (gRPC: {grpc_url}). Commands: /clip /win /ocr /ctx, /ptt (voice), /stop (mute), /quit."
+                "Jarvis Edge CLI connected to {nats_url} (gRPC: {grpc_url}). Commands: /clip /win /ocr /ctx, /focus [on [30m]|off], /digest, /ptt (voice), /stop (mute), /quit."
             );
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut active_audio: Option<Arc<AtomicBool>> = None;
             let mut last_trace_id: Option<String> = None;
+            let mut digest_sub = digest_sub.expect("digest_sub initialized for REPL");
+            let mut digest_open = true;
 
             loop {
                 print!("you> ");
@@ -940,6 +1009,18 @@ async fn main() -> ExitCode {
                         }
                         println!("\nbye.");
                         break;
+                    }
+                    maybe_digest = digest_sub.next(), if digest_open => {
+                        match maybe_digest {
+                            Some(msg) => {
+                                if let Ok(ev) = parse_agent_digest(&msg.payload) {
+                                    print_digest(&ev);
+                                }
+                            }
+                            None => {
+                                digest_open = false;
+                            }
+                        }
                     }
                     line_res = lines.next_line() => {
                         match line_res {
@@ -962,6 +1043,19 @@ async fn main() -> ExitCode {
                                         let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
                                     }
                                     println!("[audio stopped]");
+                                    continue;
+                                }
+                                if let Some(focus_res) = parse_focus_command(trimmed) {
+                                    match focus_res {
+                                        Ok(payload) => {
+                                            if let Err(err) = publish_sys_focus(&client, &payload, "edge-rust/cli").await {
+                                                eprintln!("error: {err}");
+                                            } else {
+                                                println!("[focus command sent: {}]", payload.action.as_str());
+                                            }
+                                        }
+                                        Err(err) => eprintln!("error: {err}"),
+                                    }
                                     continue;
                                 }
                                 if matches!(trimmed, "/ptt" | "/v") {
@@ -1035,7 +1129,7 @@ async fn main() -> ExitCode {
                                             }
                                         }
                                     } else if trimmed.starts_with('/') {
-                                        println!("Unknown command {trimmed:?}. Commands: /clip /win /ocr /ctx, /ptt (voice), /stop (stop audio), /quit.");
+                                        println!("Unknown command {trimmed:?}. Commands: /clip /win /ocr /ctx, /focus [on [30m]|off], /digest, /ptt (voice), /stop (stop audio), /quit.");
                                         continue;
                                     } else {
                                         (trimmed.to_string(), None)

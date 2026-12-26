@@ -26,22 +26,31 @@ use crate::audio::{
 use crate::audio_queue::AudioPlayerHandle;
 use crate::context::{
     collect_host_context, max_context_field_bytes_from_env, parse_context_command,
-    sanitize_error_detail, ContextCommand, ContextProvider, HostContext, HostContextProvider,
+    sanitize_error_detail, ActiveWindowContext, ContextCommand, ContextProvider, HostContext,
+    HostContextProvider,
 };
 use crate::events::{
-    parse_agent_confirm, parse_agent_response, parse_sys_state, CancelReason, ConfirmDecision,
-    ConfirmRequest, Envelope, SUBJECT_AGENT_CONFIRM, SUBJECT_AGENT_CONFIRM_REPLY,
-    SUBJECT_AGENT_RESPONSE, SUBJECT_INPUT_TEXT, SUBJECT_SYS_STATE_ALL,
+    parse_agent_confirm, parse_agent_digest, parse_agent_response, parse_sys_state,
+    AgentDigestEvent, CancelReason, ConfirmDecision, ConfirmRequest, DigestKind, Envelope,
+    FocusAction, FocusModeSource, SysFocusPayload, SUBJECT_AGENT_CONFIRM,
+    SUBJECT_AGENT_CONFIRM_REPLY, SUBJECT_AGENT_DIGEST, SUBJECT_AGENT_RESPONSE, SUBJECT_INPUT_TEXT,
+    SUBJECT_SYS_STATE_ALL,
+};
+use crate::focus::{
+    format_digest_header, parse_focus_command, sanitize_digest_text, sanitize_model_label,
+    AutoFocusConfig, AutoFocusTracker,
 };
 use crate::grpc_client;
 use crate::handsfree::{HandsFreeAction, HandsFreeConfig, HandsFreeProcessor};
 use crate::vad::create_vad_engine;
 use crate::wake::create_wake_engine;
-use crate::{publish_agent_cancel, publish_audio_wake, AudioPlayEvent};
+use crate::{publish_agent_cancel, publish_audio_wake, publish_sys_focus, AudioPlayEvent};
 
 const HEARTBEAT_STALE_SECS: u64 = 25;
 const MAX_CANCELLED_TRACES: usize = 32;
-const HELP_BAR_TITLE: &str = " Enter | /clip /win /ocr /ctx | ^H hf | ^R ptt | ^S stop | /quit ";
+const AUTO_FOCUS_POLL_INTERVAL_SECS: u64 = 5;
+const HELP_BAR_TITLE: &str =
+    " Enter | /clip /win /ocr /ctx | /focus /digest ^F | ^H hf | ^R ptt | /quit ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityState {
@@ -125,6 +134,9 @@ enum InternalMsg {
         prompt: String,
         result: Result<(HostContext, Vec<String>), String>,
     },
+    ActiveWindowPolled {
+        result: Result<ActiveWindowContext, String>,
+    },
 }
 
 struct TerminalGuard {
@@ -164,6 +176,9 @@ struct TuiApp {
     services: HashMap<String, ServiceStatus>,
     active_model: String,
     active_mode: String,
+    focus_mode: bool,
+    focus_reason: Option<String>,
+    pending_digest_count: u64,
     entries: Vec<ChatEntry>,
     trace_to_idx: HashMap<String, usize>,
     input: String,
@@ -189,6 +204,9 @@ impl TuiApp {
             services: HashMap::new(),
             active_model: "jarvis-fast".to_string(),
             active_mode: "read_only".to_string(),
+            focus_mode: false,
+            focus_reason: None,
+            pending_digest_count: 0,
             entries: Vec::new(),
             trace_to_idx: HashMap::new(),
             input: String::new(),
@@ -270,6 +288,65 @@ impl TuiApp {
             is_final: true,
         });
         self.auto_scroll = true;
+    }
+
+    fn push_digest_event(&mut self, ev: AgentDigestEvent) {
+        let header = format_digest_header(&ev);
+        let summary = sanitize_digest_text(&ev.summary);
+        let model = sanitize_model_label(&ev.model);
+        let role = match ev.kind {
+            DigestKind::UrgentAlert => "urgent",
+            DigestKind::Digest => "digest",
+        };
+        let mut chunks = BTreeMap::new();
+        chunks.insert(0, summary);
+        self.entries.push(ChatEntry {
+            trace_id: ev.trace_id,
+            role,
+            model: Some(model),
+            context_badge: Some(header),
+            chunks,
+            error: None,
+            is_final: true,
+        });
+        self.auto_scroll = true;
+    }
+
+    fn apply_focus_heartbeat(
+        &mut self,
+        focus_mode: Option<bool>,
+        focus_reason: Option<&str>,
+        pending_digest_count: Option<u64>,
+    ) {
+        if let Some(fm) = focus_mode {
+            self.focus_mode = fm;
+            if !fm {
+                self.focus_reason = None;
+            }
+        }
+        if let Some(raw_reason) = focus_reason {
+            let trimmed = raw_reason.trim();
+            self.focus_reason = (!trimmed.is_empty()).then(|| sanitize_model_label(trimmed));
+        }
+        if let Some(cnt) = pending_digest_count {
+            self.pending_digest_count = cnt;
+        }
+    }
+
+    fn maybe_set_digest_status_note(&mut self, ev: &AgentDigestEvent) {
+        if !self.pending_confirms.is_empty() {
+            return;
+        }
+        let header = format_digest_header(ev);
+        if ev.kind == DigestKind::Digest
+            && self
+                .status_note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("[URGENT"))
+        {
+            return;
+        }
+        self.status_note = Some(header);
     }
 
     fn expire_stale_confirms(&mut self) {
@@ -454,6 +531,10 @@ pub async fn run_tui(
         .subscribe(SUBJECT_SYS_STATE_ALL)
         .await
         .map_err(|e| format!("failed to subscribe to {SUBJECT_SYS_STATE_ALL}: {e}"))?;
+    let mut digest_sub = client
+        .subscribe(SUBJECT_AGENT_DIGEST)
+        .await
+        .map_err(|e| format!("failed to subscribe to {SUBJECT_AGENT_DIGEST}: {e}"))?;
 
     let mut term_guard = TerminalGuard::enter()?;
     let mut app = TuiApp::new();
@@ -462,9 +543,18 @@ pub async fn run_tui(
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(128);
     let mut handsfree_proc: Option<HandsFreeProcessor> = None;
     let mut render_tick = tokio::time::interval(Duration::from_millis(100));
+    let auto_focus_cfg = AutoFocusConfig::from_env();
+    let mut auto_focus_enabled = auto_focus_cfg.enabled;
+    let mut auto_focus_tracker = AutoFocusTracker::new(auto_focus_cfg);
+    let mut auto_focus_tick =
+        tokio::time::interval(Duration::from_secs(AUTO_FOCUS_POLL_INTERVAL_SECS));
+    auto_focus_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let auto_focus_in_flight = Arc::new(AtomicBool::new(false));
+    let auto_focus_shutdown = Arc::new(AtomicBool::new(false));
     let mut resp_open = true;
     let mut confirm_open = true;
     let mut state_open = true;
+    let mut digest_open = true;
 
     loop {
         let speaking = audio_player.is_speaking();
@@ -476,6 +566,23 @@ pub async fn run_tui(
         tokio::select! {
             _ = render_tick.tick() => {
                 app.expire_stale_confirms();
+            }
+            _ = auto_focus_tick.tick(), if auto_focus_enabled && !auto_focus_in_flight.load(Ordering::Acquire) => {
+                auto_focus_in_flight.store(true, Ordering::Release);
+                let in_flight_flag = Arc::clone(&auto_focus_in_flight);
+                let cancel_flag = Arc::clone(&auto_focus_shutdown);
+                let tx = internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    struct ResetFlag(Arc<AtomicBool>);
+                    impl Drop for ResetFlag {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = ResetFlag(in_flight_flag);
+                    let result = HostContextProvider::with_cancel(cancel_flag, 8192).capture_active_window();
+                    let _ = tx.send(InternalMsg::ActiveWindowPolled { result });
+                });
             }
             maybe_term = term_events.next() => {
                 match maybe_term {
@@ -494,6 +601,20 @@ pub async fn run_tui(
                         }
                         if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
                             toggle_handsfree(&mut app, &mut handsfree_proc, &frame_tx, &mut frame_rx, playback_enabled);
+                            continue;
+                        }
+                        if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            let toggle = SysFocusPayload {
+                                action: FocusAction::Toggle,
+                                enabled: None,
+                                mode: FocusModeSource::Manual,
+                                reason: None,
+                                duration_min: None,
+                            };
+                            match publish_sys_focus(&client, &toggle, "edge-rust/tui").await {
+                                Ok(()) => app.status_note = Some("Toggling focus mode...".to_string()),
+                                Err(err) => app.status_note = Some(sanitize_error_detail(&err)),
+                            }
                             continue;
                         }
                         if !app.pending_confirms.is_empty() && app.input.is_empty() && key.modifiers == KeyModifiers::NONE {
@@ -568,6 +689,27 @@ pub async fn run_tui(
                                     spawn_context_capture(&mut app, cmd, &internal_tx, |cancel, max_bytes| {
                                         Arc::new(HostContextProvider::with_cancel(cancel, max_bytes))
                                     });
+                                    continue;
+                                }
+                                if let Some(focus_res) = parse_focus_command(&text) {
+                                    match focus_res {
+                                        Ok(payload) => {
+                                            match publish_sys_focus(&client, &payload, "edge-rust/tui").await {
+                                                Ok(()) => {
+                                                    app.status_note = Some(format!(
+                                                        "Sent focus command: {}",
+                                                        payload.action.as_str()
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    app.status_note = Some(sanitize_error_detail(&err));
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            app.status_note = Some(err);
+                                        }
+                                    }
                                     continue;
                                 }
                                 if text.starts_with('/') {
@@ -658,6 +800,13 @@ pub async fn run_tui(
                                     app.active_mode = mode.clone();
                                 }
                             }
+                            if st.service == "core-go" {
+                                app.apply_focus_heartbeat(
+                                    st.focus_mode,
+                                    st.focus_reason.as_deref(),
+                                    st.pending_digest_count,
+                                );
+                            }
                             app.services.insert(
                                 st.service,
                                 ServiceStatus {
@@ -669,6 +818,19 @@ pub async fn run_tui(
                     }
                     None => {
                         state_open = false;
+                    }
+                }
+            }
+            maybe_digest = digest_sub.next(), if digest_open => {
+                match maybe_digest {
+                    Some(msg) => {
+                        if let Ok(ev) = parse_agent_digest(&msg.payload) {
+                            app.maybe_set_digest_status_note(&ev);
+                            app.push_digest_event(ev);
+                        }
+                    }
+                    None => {
+                        digest_open = false;
                     }
                 }
             }
@@ -757,6 +919,37 @@ pub async fn run_tui(
                             }
                         }
                     }
+                    Some(InternalMsg::ActiveWindowPolled { result })
+                        if auto_focus_tracker.is_enabled() =>
+                    {
+                        match result {
+                            Ok(win) => {
+                                if let Some((matched, payload)) =
+                                    auto_focus_tracker.plan_window(&win)
+                                {
+                                    match publish_sys_focus(&client, &payload, "edge-rust/tui-auto")
+                                        .await
+                                    {
+                                        Ok(()) => auto_focus_tracker.commit_transition(matched),
+                                        Err(err) => {
+                                            app.status_note = Some(sanitize_error_detail(&err));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let lower = err.to_ascii_lowercase();
+                                if lower.contains("unavailable") || lower.contains("not found") {
+                                    auto_focus_enabled = false;
+                                    app.status_note = Some(format!(
+                                        "Auto-focus disabled: {}",
+                                        sanitize_error_detail(&err)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Some(InternalMsg::ActiveWindowPolled { .. }) => {}
                     None => {}
                 }
             }
@@ -861,6 +1054,7 @@ pub async fn run_tui(
         }
     }
 
+    auto_focus_shutdown.store(true, Ordering::Relaxed);
     drop(term_guard);
     Ok(())
 }
@@ -1180,17 +1374,22 @@ fn format_entry_label(entry: &ChatEntry) -> String {
     match (&entry.model, &entry.context_badge, entry.role) {
         (Some(m), _, "jarvis") => format!("jarvis [{m} | {short_trace}]> "),
         (_, Some(badge), "you") => format!("you [{short_trace} | {badge}]> "),
+        (Some(m), Some(badge), "urgent") | (Some(m), Some(badge), "digest") => {
+            format!("{badge} ({m})> ")
+        }
         _ => format!("{} [{short_trace}]> ", entry.role),
     }
 }
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let has_confirm = !app.pending_confirms.is_empty();
+    let wide_status = f.area().width >= 145;
+    let status_height = if wide_status { 3 } else { 4 };
     let chunks = if has_confirm {
         Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(status_height),
                 Constraint::Min(5),
                 Constraint::Length(7),
                 Constraint::Length(3),
@@ -1200,7 +1399,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(status_height),
                 Constraint::Min(5),
                 Constraint::Length(3),
             ])
@@ -1219,34 +1418,82 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     } else {
         Color::DarkGray
     };
+    let focus_label = if app.focus_mode {
+        if let Some(reason) = &app.focus_reason {
+            format!("ON ({}) [{}]", app.pending_digest_count, reason)
+        } else {
+            format!("ON ({})", app.pending_digest_count)
+        }
+    } else {
+        "OFF".to_string()
+    };
+    let focus_style = if app.focus_mode {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
 
-    let status_line = Line::from(vec![
-        Span::styled(" core-go:", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(core_lbl, Style::default().fg(core_col)),
-        Span::raw(" | "),
-        Span::styled("ml-python:", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(ml_lbl, Style::default().fg(ml_col)),
-        Span::raw(" | "),
-        Span::styled(
-            "integrations-ts:",
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(int_lbl, Style::default().fg(int_col)),
-        Span::raw(" | "),
-        Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(edge_lbl, Style::default().fg(edge_col)),
-        Span::raw(" | handsfree:"),
-        Span::styled(hf_label, Style::default().fg(hf_color)),
-        Span::raw(format!(
-            " | vad: {} | model: {} | mode: {} ",
-            app.vad_engine_name, app.active_model, app.active_mode
-        )),
-    ]);
+    let status_lines = if wide_status {
+        vec![Line::from(vec![
+            Span::styled(" core-go:", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(core_lbl, Style::default().fg(core_col)),
+            Span::raw(" | "),
+            Span::styled("ml-python:", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(ml_lbl, Style::default().fg(ml_col)),
+            Span::raw(" | "),
+            Span::styled(
+                "integrations-ts:",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(int_lbl, Style::default().fg(int_col)),
+            Span::raw(" | "),
+            Span::styled("edge-rust:", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(edge_lbl, Style::default().fg(edge_col)),
+            Span::raw(" | "),
+            Span::styled("focus:", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(focus_label, focus_style),
+            Span::raw(" | hf:"),
+            Span::styled(hf_label, Style::default().fg(hf_color)),
+            Span::raw(format!(
+                " | vad:{} | {} | {} ",
+                app.vad_engine_name, app.active_model, app.active_mode
+            )),
+        ])]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(" core:", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(core_lbl, Style::default().fg(core_col)),
+                Span::raw(" | "),
+                Span::styled("ml:", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(ml_lbl, Style::default().fg(ml_col)),
+                Span::raw(" | "),
+                Span::styled("int:", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(int_lbl, Style::default().fg(int_col)),
+                Span::raw(" | "),
+                Span::styled("edge:", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(edge_lbl, Style::default().fg(edge_col)),
+                Span::raw(" "),
+            ]),
+            Line::from(vec![
+                Span::styled(" focus:", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(focus_label, focus_style),
+                Span::raw(" | hf:"),
+                Span::styled(hf_label, Style::default().fg(hf_color)),
+                Span::raw(format!(
+                    " | vad:{} | {} | {} ",
+                    app.vad_engine_name, app.active_model, app.active_mode
+                )),
+            ]),
+        ]
+    };
 
-    let status_widget = Paragraph::new(status_line).block(
+    let status_widget = Paragraph::new(status_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" Jarvis V1.5 Status "),
+            .title(" Jarvis V1.6 Status "),
     );
     f.render_widget(status_widget, chunks[0]);
 
@@ -1255,6 +1502,12 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         let header_style = if entry.role == "you" {
             Style::default()
                 .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if entry.role == "urgent" {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if entry.role == "digest" {
+            Style::default()
+                .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD)
         } else if entry.role == "approval" {
             Style::default()
@@ -1272,10 +1525,25 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
         let body = entry.display_text();
         let suffix = if !entry.is_final { " ..." } else { "" };
 
-        lines.push(Line::from(vec![
-            Span::styled(label, header_style),
-            Span::raw(format!("{body}{suffix}")),
-        ]));
+        if body.contains('\n') {
+            let mut body_lines = body.lines();
+            let first = body_lines.next().unwrap_or("");
+            lines.push(Line::from(vec![
+                Span::styled(label, header_style),
+                Span::raw(first.to_string()),
+            ]));
+            for rest_line in body_lines {
+                lines.push(Line::raw(rest_line.to_string()));
+            }
+            if !suffix.is_empty() {
+                lines.push(Line::raw(suffix.to_string()));
+            }
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(label, header_style),
+                Span::raw(format!("{body}{suffix}")),
+            ]));
+        }
         lines.push(Line::raw(""));
     }
 
@@ -1571,5 +1839,98 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("approval gate"));
+    }
+
+    #[test]
+    fn digest_and_urgent_entries_render_labels_cleanly() {
+        use crate::events::{DigestItem, ProactivePriority};
+        use ratatui::backend::TestBackend;
+
+        let mut app = TuiApp::new();
+        app.apply_focus_heartbeat(Some(true), Some("manual"), Some(3));
+        assert!(app.focus_mode);
+        assert_eq!(app.focus_reason.as_deref(), Some("manual"));
+        assert_eq!(app.pending_digest_count, 3);
+
+        let urgent = AgentDigestEvent {
+            trace_id: "t-u".to_string(),
+            kind: DigestKind::UrgentAlert,
+            count: 1,
+            summary: "Alerta\x1b[31m crítico".to_string(),
+            items: vec![DigestItem {
+                app: "n8n".to_string(),
+                title: "Falha".to_string(),
+                priority: ProactivePriority::Urgent,
+                timestamp: "2026-12-26T17:00:00Z".to_string(),
+            }],
+            model: "deterministic-fallback\x1b[32m".to_string(),
+        };
+        let batch = AgentDigestEvent {
+            trace_id: "t-d".to_string(),
+            kind: DigestKind::Digest,
+            count: 2,
+            summary: "Resumo\n- gmail: Deploy".to_string(),
+            items: vec![
+                DigestItem {
+                    app: "gmail".to_string(),
+                    title: "Deploy".to_string(),
+                    priority: ProactivePriority::High,
+                    timestamp: "2026-12-26T17:01:00Z".to_string(),
+                },
+                DigestItem {
+                    app: "whatsapp".to_string(),
+                    title: "Oi".to_string(),
+                    priority: ProactivePriority::Low,
+                    timestamp: "2026-12-26T17:02:00Z".to_string(),
+                },
+            ],
+            model: "jarvis-local".to_string(),
+        };
+
+        app.maybe_set_digest_status_note(&urgent);
+        app.maybe_set_digest_status_note(&batch);
+        assert_eq!(app.status_note.as_deref(), Some("[URGENT]"));
+
+        app.push_digest_event(urgent);
+        app.push_digest_event(batch);
+
+        assert_eq!(
+            format_entry_label(&app.entries[0]),
+            "[URGENT] (deterministic-fallback)> "
+        );
+        assert_eq!(app.entries[0].display_text(), "Alerta crítico");
+        assert_eq!(
+            format_entry_label(&app.entries[1]),
+            "[DIGEST — 2 eventos] (jarvis-local)> "
+        );
+        assert!(app.entries[1].display_text().contains('\n'));
+
+        // Verify focus:ON:manual (3) is visible inside an 80-column terminal.
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| draw_ui(f, &mut app, false))
+            .expect("draw ui");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("focus:ON (3) [manual]"),
+            "expected focus badge visible on 80-col terminal, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("- gmail: Deploy"),
+            "expected multi-line digest line rendered"
+        );
+
+        // Clearing focus via omitted focus_reason clears stale reason.
+        app.apply_focus_heartbeat(Some(false), None, Some(0));
+        assert!(!app.focus_mode);
+        assert!(app.focus_reason.is_none());
+        assert_eq!(app.pending_digest_count, 0);
     }
 }

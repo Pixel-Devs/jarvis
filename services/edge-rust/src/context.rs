@@ -698,8 +698,21 @@ impl ContextProvider for HostContextProvider {
                 if title.is_empty() {
                     return Err("no active window is currently focused".to_string());
                 }
+                let class = run_command_with_timeout(
+                    "xdotool",
+                    &["getactivewindow", "getwindowclassname"],
+                    None,
+                    ACTIVE_WINDOW_TIMEOUT,
+                    MAX_META_STDOUT_BYTES,
+                    MAX_STDERR_BYTES,
+                    cancel,
+                )
+                .ok()
+                .filter(|c| c.success)
+                .map(|c| String::from_utf8_lossy(&c.stdout).trim().to_string())
+                .unwrap_or_default();
                 Ok(ActiveWindowContext {
-                    class: String::new(),
+                    class,
                     title,
                     workspace: None,
                 })

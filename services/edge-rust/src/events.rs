@@ -12,6 +12,8 @@ pub const SUBJECT_AGENT_CONFIRM_REPLY: &str = "jarvis.agent.confirm.reply";
 pub const SUBJECT_AGENT_CANCEL: &str = "jarvis.agent.cancel";
 pub const SUBJECT_AUDIO_WAKE: &str = "jarvis.audio.wake";
 pub const SUBJECT_AUDIO_PLAY: &str = "jarvis.audio.play";
+pub const SUBJECT_SYS_FOCUS: &str = "jarvis.sys.focus";
+pub const SUBJECT_AGENT_DIGEST: &str = "jarvis.agent.digest";
 pub const SUBJECT_SYS_STATE_EDGE: &str = "jarvis.sys.state.edge-rust";
 pub const SUBJECT_SYS_STATE_ALL: &str = "jarvis.sys.state.>";
 
@@ -160,6 +162,254 @@ impl Envelope {
             payload,
         }
     }
+
+    pub fn new_sys_focus(focus: &SysFocusPayload, source: &str) -> Self {
+        let mut payload = Map::new();
+        payload.insert(
+            "action".to_string(),
+            Value::String(focus.action.as_str().to_string()),
+        );
+        if let Some(enabled) = focus.enabled {
+            payload.insert("enabled".to_string(), Value::Bool(enabled));
+        }
+        payload.insert(
+            "mode".to_string(),
+            Value::String(focus.mode.as_str().to_string()),
+        );
+        if let Some(reason) = &focus.reason {
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                payload.insert("reason".to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+        if let Some(dur) = focus.duration_min {
+            payload.insert("duration_min".to_string(), Value::from(dur));
+        }
+        Self {
+            trace_id: Uuid::now_v7().to_string(),
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            source: source.to_string(),
+            priority: Priority::Normal,
+            payload,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FocusAction {
+    Set,
+    Toggle,
+    Digest,
+}
+
+impl FocusAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FocusAction::Set => "set",
+            FocusAction::Toggle => "toggle",
+            FocusAction::Digest => "digest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FocusModeSource {
+    Manual,
+    Auto,
+}
+
+impl FocusModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FocusModeSource::Manual => "manual",
+            FocusModeSource::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysFocusPayload {
+    pub action: FocusAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    pub mode: FocusModeSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_min: Option<u64>,
+}
+
+#[allow(dead_code)]
+pub fn parse_sys_focus(bytes: &[u8]) -> Result<(Envelope, SysFocusPayload), String> {
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid sys.focus JSON: {err}"))?;
+    let action_str = env
+        .payload
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "sys.focus missing payload.action".to_string())?;
+    let action = match action_str {
+        "set" => FocusAction::Set,
+        "toggle" => FocusAction::Toggle,
+        "digest" => FocusAction::Digest,
+        other => return Err(format!("sys.focus invalid payload.action: {other}")),
+    };
+    let mode_str = env
+        .payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "sys.focus missing payload.mode".to_string())?;
+    let mode = match mode_str {
+        "manual" => FocusModeSource::Manual,
+        "auto" => FocusModeSource::Auto,
+        other => return Err(format!("sys.focus invalid payload.mode: {other}")),
+    };
+    let enabled = match env.payload.get("enabled") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("sys.focus payload.enabled must be a boolean".to_string()),
+    };
+    if action == FocusAction::Set && enabled.is_none() {
+        return Err("sys.focus requires payload.enabled when action=set".to_string());
+    }
+    let reason = match env.payload.get("reason") {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("sys.focus payload.reason must be a string".to_string()),
+    };
+    let duration_min = match env.payload.get("duration_min") {
+        None => None,
+        Some(Value::Number(n)) => {
+            let val = n.as_u64().ok_or_else(|| {
+                "sys.focus payload.duration_min must be an integer >= 0".to_string()
+            })?;
+            if val > crate::focus::MAX_FOCUS_DURATION_MIN {
+                return Err(format!(
+                    "sys.focus payload.duration_min must be <= {}",
+                    crate::focus::MAX_FOCUS_DURATION_MIN
+                ));
+            }
+            Some(val)
+        }
+        Some(_) => return Err("sys.focus payload.duration_min must be an integer".to_string()),
+    };
+
+    Ok((
+        env,
+        SysFocusPayload {
+            action,
+            enabled,
+            mode,
+            reason,
+            duration_min,
+        },
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestKind {
+    UrgentAlert,
+    Digest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProactivePriority {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestItem {
+    pub app: String,
+    pub title: String,
+    pub priority: ProactivePriority,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDigestEvent {
+    pub trace_id: String,
+    pub kind: DigestKind,
+    pub count: u64,
+    pub summary: String,
+    pub items: Vec<DigestItem>,
+    pub model: String,
+}
+
+pub fn parse_agent_digest(bytes: &[u8]) -> Result<AgentDigestEvent, String> {
+    let env: Envelope =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid agent.digest JSON: {err}"))?;
+
+    let kind_str = env
+        .payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agent.digest missing payload.kind".to_string())?;
+    let kind = match kind_str {
+        "urgent_alert" => DigestKind::UrgentAlert,
+        "digest" => DigestKind::Digest,
+        other => return Err(format!("agent.digest invalid payload.kind: {other}")),
+    };
+
+    let count = env
+        .payload
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "agent.digest missing integer payload.count".to_string())?;
+
+    let summary = env
+        .payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agent.digest missing non-empty payload.summary".to_string())?
+        .to_string();
+
+    let items_val = env
+        .payload
+        .get("items")
+        .ok_or_else(|| "agent.digest missing payload.items".to_string())?;
+    let items: Vec<DigestItem> = serde_json::from_value(items_val.clone())
+        .map_err(|err| format!("agent.digest invalid payload.items: {err}"))?;
+    if count != items.len() as u64 {
+        return Err(format!(
+            "agent.digest count ({count}) does not match items length ({})",
+            items.len()
+        ));
+    }
+    for item in &items {
+        if item.app.trim().is_empty() || item.title.trim().is_empty() {
+            return Err("agent.digest item app and title must not be empty".to_string());
+        }
+        chrono::DateTime::parse_from_rfc3339(&item.timestamp)
+            .map_err(|err| format!("agent.digest item invalid RFC3339 timestamp: {err}"))?;
+    }
+
+    let model = env
+        .payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agent.digest missing non-empty payload.model".to_string())?
+        .to_string();
+
+    Ok(AgentDigestEvent {
+        trace_id: env.trace_id,
+        kind,
+        count,
+        summary,
+        items,
+        model,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +814,9 @@ pub struct SysStateEvent {
     pub uptime_sec: u64,
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub focus_mode: Option<bool>,
+    pub focus_reason: Option<String>,
+    pub pending_digest_count: Option<u64>,
 }
 
 pub fn parse_sys_state(subject: &str, bytes: &[u8]) -> Result<SysStateEvent, String> {
@@ -618,12 +871,28 @@ pub fn parse_sys_state(subject: &str, bytes: &[u8]) -> Result<SysStateEvent, Str
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
+    let focus_mode = env.payload.get("focus_mode").and_then(Value::as_bool);
+
+    let focus_reason = env
+        .payload
+        .get("focus_reason")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let pending_digest_count = env
+        .payload
+        .get("pending_digest_count")
+        .and_then(Value::as_u64);
+
     Ok(SysStateEvent {
         service,
         status,
         uptime_sec,
         model,
         mode,
+        focus_mode,
+        focus_reason,
+        pending_digest_count,
     })
 }
 
@@ -930,5 +1199,81 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn sys_focus_agent_digest_and_focus_heartbeat_round_trip() {
+        let focus_payload = SysFocusPayload {
+            action: FocusAction::Set,
+            enabled: Some(true),
+            mode: FocusModeSource::Manual,
+            reason: Some("deep work".to_string()),
+            duration_min: Some(30),
+        };
+        let env = Envelope::new_sys_focus(&focus_payload, "edge-rust/tui");
+        let bytes = serde_json::to_vec(&env).expect("serialize sys.focus");
+        let (decoded_env, parsed) = parse_sys_focus(&bytes).expect("parse sys.focus");
+        assert_eq!(decoded_env.source, "edge-rust/tui");
+        assert_eq!(parsed, focus_payload);
+
+        let bad_focus = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"cli","priority":"normal","payload":{"action":"set","mode":"manual"}}"#;
+        assert!(parse_sys_focus(bad_focus).is_err());
+
+        let digest_raw = br#"{
+            "trace_id": "019af000-0000-7000-8000-000000000777",
+            "timestamp": "2026-12-26T17:05:00Z",
+            "source": "core-go/focus",
+            "priority": "high",
+            "payload": {
+                "kind": "urgent_alert",
+                "count": 1,
+                "summary": "[URGENTE] n8n: Alerta de deploy",
+                "items": [{
+                    "app": "n8n",
+                    "title": "Alerta de deploy",
+                    "priority": "urgent",
+                    "timestamp": "2026-12-26T17:04:59Z"
+                }],
+                "model": "deterministic-fallback"
+            }
+        }"#;
+        let digest = parse_agent_digest(digest_raw).expect("parse agent.digest");
+        assert_eq!(digest.kind, DigestKind::UrgentAlert);
+        assert_eq!(digest.count, 1);
+        assert_eq!(digest.items.len(), 1);
+        assert_eq!(digest.items[0].priority, ProactivePriority::Urgent);
+        assert_eq!(digest.model, "deterministic-fallback");
+
+        let bad_digest = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"core-go/focus","priority":"normal","payload":{"kind":"digest","count":1,"summary":"","items":[],"model":"jarvis-local"}}"#;
+        assert!(parse_agent_digest(bad_digest).is_err());
+        let bad_count = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"core-go/focus","priority":"normal","payload":{"kind":"digest","count":2,"summary":"ok","items":[],"model":"jarvis-local"}}"#;
+        assert!(parse_agent_digest(bad_count).is_err());
+        let bad_item_ts = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"core-go/focus","priority":"normal","payload":{"kind":"digest","count":1,"summary":"ok","items":[{"app":"gmail","title":"Hi","priority":"low","timestamp":"not-a-date"}],"model":"jarvis-local"}}"#;
+        assert!(parse_agent_digest(bad_item_ts).is_err());
+        let bad_item_empty = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"core-go/focus","priority":"normal","payload":{"kind":"digest","count":1,"summary":"ok","items":[{"app":"","title":"Hi","priority":"low","timestamp":"2026-12-26T17:00:00Z"}],"model":"jarvis-local"}}"#;
+        assert!(parse_agent_digest(bad_item_empty).is_err());
+        let bad_dur = br#"{"trace_id":"t","timestamp":"2026-12-26T17:00:00Z","source":"cli","priority":"normal","payload":{"action":"set","enabled":true,"mode":"manual","duration_min":10081}}"#;
+        assert!(parse_sys_focus(bad_dur).is_err());
+
+        let hb_raw = br#"{
+            "trace_id": "core-go-heartbeat",
+            "timestamp": "2026-12-26T17:06:00Z",
+            "source": "core-go/daemon",
+            "priority": "low",
+            "payload": {
+                "service": "core-go",
+                "status": "ready",
+                "uptime_sec": 60,
+                "model": "jarvis-fast",
+                "mode": "read_only",
+                "focus_mode": true,
+                "focus_reason": "manual",
+                "pending_digest_count": 3
+            }
+        }"#;
+        let hb = parse_sys_state("jarvis.sys.state.core-go", hb_raw).expect("parse focus hb");
+        assert_eq!(hb.focus_mode, Some(true));
+        assert_eq!(hb.focus_reason.as_deref(), Some("manual"));
+        assert_eq!(hb.pending_digest_count, Some(3));
     }
 }
