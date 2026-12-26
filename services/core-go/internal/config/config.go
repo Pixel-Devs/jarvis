@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"jarvis/services/core-go/internal/focus"
 )
 
 const (
@@ -31,6 +33,9 @@ type Config struct {
 	MaxToolIterations  int
 	GatewayTimeout     time.Duration
 	ConfirmTimeout     time.Duration
+	FocusSchedule      string
+	DigestModel        string
+	DigestTimeout      time.Duration
 	MCPDocsBin         string
 	MCPDocsRoot        string
 	MCPIntegrationsURL string
@@ -47,6 +52,9 @@ func Load() (Config, error) {
 		MaxToolIterations:  6,
 		GatewayTimeout:     90 * time.Second,
 		ConfirmTimeout:     30 * time.Second,
+		FocusSchedule:      strings.TrimSpace(os.Getenv("FOCUS_SCHEDULE")),
+		DigestModel:        envOrDefault("DIGEST_MODEL", focus.DefaultDigestModel),
+		DigestTimeout:      20 * time.Second,
 		MCPDocsBin:         strings.TrimSpace(os.Getenv("MCP_DOCS_BIN")),
 		MCPDocsRoot:        envOrDefault("MCP_DOCS_ROOT", "/data/docs"),
 		MCPIntegrationsURL: strings.TrimSpace(os.Getenv("MCP_INTEGRATIONS_URL")),
@@ -76,8 +84,20 @@ func Load() (Config, error) {
 		cfg.ConfirmTimeout = time.Duration(sec) * time.Second
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("DIGEST_TIMEOUT_SEC")); raw != "" {
+		sec, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid DIGEST_TIMEOUT_SEC %q: %w", raw, err)
+		}
+		cfg.DigestTimeout = time.Duration(sec) * time.Second
+	}
+
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
+	}
+
+	if cfg.DigestTimeout > cfg.GatewayTimeout {
+		cfg.DigestTimeout = cfg.GatewayTimeout
 	}
 
 	return cfg, nil
@@ -112,6 +132,14 @@ func (c Config) validate() error {
 
 	if c.ConfirmTimeout < time.Second || c.ConfirmTimeout > 300*time.Second {
 		return fmt.Errorf("CONFIRM_TIMEOUT_SEC must be between 1 and 300, got %s", c.ConfirmTimeout)
+	}
+
+	if c.DigestTimeout <= 0 || c.DigestTimeout > 180*time.Second {
+		return fmt.Errorf("DIGEST_TIMEOUT_SEC must be between 1 and 180, got %s", c.DigestTimeout)
+	}
+
+	if _, err := focus.ParseSchedule(c.FocusSchedule); err != nil {
+		return err
 	}
 
 	if c.MCPIntegrationsURL != "" {

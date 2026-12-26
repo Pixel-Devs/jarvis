@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"jarvis/services/core-go/internal/events"
+	"jarvis/services/core-go/internal/focus"
 )
 
 func TestHostContextLogAttrs_EmitsMetadataWithoutLeakingContent(t *testing.T) {
@@ -72,5 +73,64 @@ func TestHostContextLogAttrs_EmitsMetadataWithoutLeakingContent(t *testing.T) {
 	}
 	if nilParsed["context_truncated"] != false {
 		t.Fatalf("expected context_truncated=false for nil, got %v", nilParsed["context_truncated"])
+	}
+}
+
+func TestFocusAndDigestLogAttrs_EmitMetadataWithoutLeakingContent(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	ev := events.ProactiveEvent{
+		TraceID:   "trace-ev-1",
+		Timestamp: "2026-12-26T17:00:00Z",
+		App:       "gmail",
+		EventType: "email.received",
+		Title:     "PRIVATE_EMAIL_SUBJECT",
+		Body:      "PRIVATE_EMAIL_BODY_SECRET",
+		Sender:    "vip@private.example",
+		Priority:  "high",
+		Metadata:  map[string]any{"token": "META_SECRET"},
+	}
+	digest := events.DigestPayload{
+		Kind:    events.DigestKindBatch,
+		Count:   1,
+		Summary: "PRIVATE_DIGEST_SUMMARY",
+		Items:   []events.DigestItem{{App: "gmail", Title: ev.Title, Priority: "high", Timestamp: ev.Timestamp}},
+		Model:   "jarvis-local",
+	}
+
+	logger.Info("ingested proactive event", proactiveEventLogAttrs(ev, "focus_queue", 1)...)
+	logger.Info("focus state updated", focusStateLogAttrs("trace-f-1", focus.FocusState{Enabled: true, Mode: focus.ModeManual, Reason: "manual"}, "manual", 30, 1)...)
+	logger.Info("published agent digest", digestLogAttrs("trace-d-1", digest)...)
+
+	raw := buf.String()
+	for _, forbidden := range []string{
+		"PRIVATE_EMAIL_SUBJECT",
+		"PRIVATE_EMAIL_BODY_SECRET",
+		"vip@private.example",
+		"META_SECRET",
+		"PRIVATE_DIGEST_SUMMARY",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("structured log leaked sensitive notification content %q: %s", forbidden, raw)
+		}
+	}
+	for _, required := range []string{
+		`"app":"gmail"`,
+		`"priority":"high"`,
+		`"routed_to":"focus_queue"`,
+		`"focus_mode":true`,
+		`"model":"jarvis-local"`,
+		`"count":1`,
+	} {
+		if !strings.Contains(raw, required) {
+			t.Fatalf("expected structured log field %s in %s", required, raw)
+		}
+	}
+}
+
+func TestNewJetStreamMsg_RejectsNilAndNonJetStreamMsg(t *testing.T) {
+	if _, err := newJetStreamMsg(nil); err == nil {
+		t.Fatal("expected error for nil jetstream message")
 	}
 }
