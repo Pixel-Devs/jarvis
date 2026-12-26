@@ -13,7 +13,7 @@
 - [x] **V1.3:** Wake Word local (`ort` + fallback `EnergyVad`/`VadFallbackWake`), *wake acknowledgment* local (bip ~120ms), *endpointing* por silêncio (`--handsfree` / `Ctrl+H`) e *barge-in* automático via `jarvis.agent.cancel`.
 - [x] **V1.2:** Multi-MCP (`integrations-ts` em TypeScript/`pnpm` sobre SSE para notas Markdown sandboxed) com *Approval Gates* (`jarvis.agent.confirm` / `jarvis.agent.confirm.reply` + prompt interativo na TUI).
 - [ ] Conectores externos (`n8n`, WhatsApp, Gmail, Calendar) protegidos pelos *Approval Gates*.
-- [ ] Contexto sob demanda no `edge-rust` (clipboard / janela ativa / OCR pontual).
+- [x] **V1.5:** Contexto sob demanda no `edge-rust` (clipboard / janela ativa / OCR pontual 100% opt-in, `<host_context untrusted="true">` preservando o prefixo estático V1.4 e logs apenas com metadados).
 - [ ] Focus Mode automático e Digest inteligente (batching de notificações no NATS JetStream).
 - [x] **V1.2:** Parallel Tool Calling (`ToolReadOnly` em paralelo preservando ordem) no `core-go`.
 - [x] **V1.4:** Prompt Caching nativo (prefixo estático determinístico `[system + tools]` no `core-go`, `drop_params: true` no LiteLLM e telemetria de `cached_tokens`, `cache_hit_ratio` e `ttft_ms`).
