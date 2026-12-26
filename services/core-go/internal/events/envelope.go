@@ -138,7 +138,16 @@ func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
 	for end > 0 && !utf8.RuneStart(s[end]) {
 		end--
 	}
-	return s[:end], true
+	return strings.Clone(s[:end]), true
+}
+
+func truncateForErr(s string, maxRunes int) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 // ExtractText returns the trimmed non-empty payload["text"] field from an Envelope.
@@ -159,7 +168,7 @@ func ExtractText(env Envelope) (string, error) {
 }
 
 // ExtractInputText extracts payload["text"] and optional validated payload["context"]
-// from a jarvis.input.text Envelope.
+// from a jarvis.input.text Envelope, matching contracts/schemas/events.schema.json strictly.
 func ExtractInputText(env Envelope) (string, *HostContext, error) {
 	text, err := ExtractText(env)
 	if err != nil {
@@ -167,15 +176,48 @@ func ExtractInputText(env Envelope) (string, *HostContext, error) {
 	}
 
 	rawCtx, exists := env.Payload["context"]
-	if !exists || rawCtx == nil {
+	if !exists {
 		return text, nil, nil
 	}
+	if rawCtx == nil {
+		return "", nil, errors.New("payload.context must be an object, not null")
+	}
 
-	if _, ok := rawCtx.(map[string]any); !ok {
+	rawCtxMap, ok := rawCtx.(map[string]any)
+	if !ok {
 		return "", nil, errors.New("payload.context must be an object")
 	}
 
-	encoded, err := json.Marshal(rawCtx)
+	// Enforce case-sensitive schema keys and reject explicit JSON nulls on optional keys.
+	for k, v := range rawCtxMap {
+		switch k {
+		case "sources", "clipboard", "active_window", "ocr_text", "truncated":
+		default:
+			return "", nil, fmt.Errorf("unknown field %q in payload.context", truncateForErr(k, 48))
+		}
+		if v == nil {
+			return "", nil, fmt.Errorf("payload.context.%s must not be null", k)
+		}
+	}
+
+	if rawWin, hasWin := rawCtxMap["active_window"]; hasWin {
+		winMap, ok := rawWin.(map[string]any)
+		if !ok {
+			return "", nil, errors.New("payload.context.active_window must be an object")
+		}
+		for k, v := range winMap {
+			switch k {
+			case "class", "title", "workspace":
+			default:
+				return "", nil, fmt.Errorf("unknown field %q in payload.context.active_window", truncateForErr(k, 48))
+			}
+			if v == nil {
+				return "", nil, fmt.Errorf("payload.context.active_window.%s must not be null", k)
+			}
+		}
+	}
+
+	encoded, err := json.Marshal(rawCtxMap)
 	if err != nil {
 		return "", nil, fmt.Errorf("encode payload.context: %w", err)
 	}
@@ -212,13 +254,24 @@ func ExtractInputText(env Envelope) (string, *HostContext, error) {
 		switch src {
 		case ContextSourceClipboard, ContextSourceActiveWindow, ContextSourceOCR:
 		default:
-			return "", nil, fmt.Errorf("invalid payload.context.sources entry %q", src)
+			return "", nil, fmt.Errorf("invalid payload.context.sources entry %q", truncateForErr(src, 48))
 		}
 		if _, dup := seen[src]; dup {
 			return "", nil, fmt.Errorf("duplicate payload.context.sources entry %q", src)
 		}
 		seen[src] = struct{}{}
 		sources = append(sources, src)
+	}
+
+	// Enforce consistency between declared sources and populated fields.
+	if _, hasClip := seen[ContextSourceClipboard]; hasClip != (dto.Clipboard != nil) {
+		return "", nil, errors.New("payload.context.clipboard presence must match payload.context.sources")
+	}
+	if _, hasWin := seen[ContextSourceActiveWindow]; hasWin != (dto.ActiveWindow != nil) {
+		return "", nil, errors.New("payload.context.active_window presence must match payload.context.sources")
+	}
+	if _, hasOCR := seen[ContextSourceOCR]; hasOCR != (dto.OCRText != nil) {
+		return "", nil, errors.New("payload.context.ocr_text presence must match payload.context.sources")
 	}
 
 	hc := &HostContext{

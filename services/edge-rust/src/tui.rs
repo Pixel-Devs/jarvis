@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,8 @@ use crate::audio::{
 };
 use crate::audio_queue::AudioPlayerHandle;
 use crate::context::{
-    collect_host_context, max_context_field_bytes_from_env, parse_context_command, ContextCommand,
-    ContextProvider, HostContext, HostContextProvider,
+    collect_host_context, max_context_field_bytes_from_env, parse_context_command,
+    sanitize_error_detail, ContextCommand, ContextProvider, HostContext, HostContextProvider,
 };
 use crate::events::{
     parse_agent_confirm, parse_agent_response, parse_sys_state, CancelReason, ConfirmDecision,
@@ -40,6 +41,7 @@ use crate::{publish_agent_cancel, publish_audio_wake, AudioPlayEvent};
 
 const HEARTBEAT_STALE_SECS: u64 = 25;
 const MAX_CANCELLED_TRACES: usize = 32;
+const HELP_BAR_TITLE: &str = " Enter | /clip /win /ocr /ctx | ^H hf | ^R ptt | ^S stop | /quit ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityState {
@@ -178,6 +180,7 @@ struct TuiApp {
     cancelled_traces: VecDeque<String>,
     capturing_context: bool,
     capture_seq: u64,
+    capture_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl TuiApp {
@@ -202,17 +205,24 @@ impl TuiApp {
             cancelled_traces: VecDeque::with_capacity(MAX_CANCELLED_TRACES),
             capturing_context: false,
             capture_seq: 0,
+            capture_cancel: None,
         }
     }
 
-    fn begin_context_capture(&mut self) -> u64 {
+    fn begin_context_capture(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.cancel_context_capture();
         self.capture_seq = self.capture_seq.wrapping_add(1);
+        let flag = Arc::new(AtomicBool::new(false));
         self.capturing_context = true;
+        self.capture_cancel = Some(Arc::clone(&flag));
         self.status_note = Some("Capturing host context...".to_string());
-        self.capture_seq
+        (self.capture_seq, flag)
     }
 
     fn cancel_context_capture(&mut self) {
+        if let Some(flag) = self.capture_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         if self.capturing_context {
             self.capture_seq = self.capture_seq.wrapping_add(1);
             self.capturing_context = false;
@@ -224,6 +234,7 @@ impl TuiApp {
             return false;
         }
         self.capturing_context = false;
+        self.capture_cancel = None;
         true
     }
 
@@ -554,7 +565,9 @@ pub async fn run_tui(
                                     continue;
                                 }
                                 if let Some(cmd) = parse_context_command(&text) {
-                                    spawn_context_capture(&mut app, cmd, &internal_tx, Arc::new(HostContextProvider));
+                                    spawn_context_capture(&mut app, cmd, &internal_tx, |cancel, max_bytes| {
+                                        Arc::new(HostContextProvider::with_cancel(cancel, max_bytes))
+                                    });
                                     continue;
                                 }
                                 if text.starts_with('/') {
@@ -706,12 +719,19 @@ pub async fn run_tui(
                         }
                         match result {
                             Ok((ctx, warnings)) => {
-                                let warn_note = if warnings.is_empty() {
+                                let mut notes: Vec<String> = Vec::new();
+                                if ctx.is_truncated() {
+                                    notes.push("context truncated".to_string());
+                                }
+                                for w in warnings {
+                                    notes.push(sanitize_error_detail(&w));
+                                }
+                                let post_note = if notes.is_empty() {
                                     None
                                 } else {
-                                    Some(warnings.join("; "))
+                                    Some(notes.join("; "))
                                 };
-                                if let Err(err) = submit_prompt_with_context(
+                                match submit_prompt_with_context(
                                     &client,
                                     &mut app,
                                     &mut handsfree_proc,
@@ -721,13 +741,19 @@ pub async fn run_tui(
                                 )
                                 .await
                                 {
-                                    app.status_note = Some(err);
-                                } else if warn_note.is_some() {
-                                    app.status_note = warn_note;
+                                    Ok(true) => {
+                                        if post_note.is_some() {
+                                            app.status_note = post_note;
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        app.status_note = Some(sanitize_error_detail(&err));
+                                    }
                                 }
                             }
                             Err(err) => {
-                                app.status_note = Some(err);
+                                app.status_note = Some(sanitize_error_detail(&err));
                             }
                         }
                     }
@@ -750,6 +776,7 @@ pub async fn run_tui(
                         for action in actions {
                             match action {
                                 HandsFreeAction::WakeDetected { trace_id, keyword, confidence, engine } => {
+                                    app.cancel_context_capture();
                                     if let Some(prev) = app.active_trace_id.take() {
                                         app.mark_cancelled(prev.clone());
                                         let _ = publish_agent_cancel(&client, &prev, CancelReason::NewInput).await;
@@ -764,6 +791,7 @@ pub async fn run_tui(
                                     }
                                 }
                                 HandsFreeAction::BargeInDetected { new_trace_id, reason } => {
+                                    app.cancel_context_capture();
                                     let target = app
                                         .active_trace_id
                                         .take()
@@ -977,12 +1005,19 @@ fn toggle_handsfree(
     }
 }
 
-fn spawn_context_capture(
+fn spawn_context_capture<F>(
     app: &mut TuiApp,
     cmd: ContextCommand,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
-    provider: Arc<dyn ContextProvider>,
-) {
+    make_provider: F,
+) where
+    F: FnOnce(Arc<AtomicBool>, usize) -> Arc<dyn ContextProvider>,
+{
+    if !app.pending_confirms.is_empty() {
+        app.status_note =
+            Some("Resolve pending approval gate before capturing host context".to_string());
+        return;
+    }
     if app.recording.is_some() {
         app.status_note = Some("Stop PTT recording before capturing host context".to_string());
         return;
@@ -991,8 +1026,9 @@ fn spawn_context_capture(
         app.status_note = Some("Context capture already in progress".to_string());
         return;
     }
-    let capture_seq = app.begin_context_capture();
+    let (capture_seq, cancel_flag) = app.begin_context_capture();
     let max_bytes = max_context_field_bytes_from_env();
+    let provider = make_provider(cancel_flag, max_bytes);
     let tx = internal_tx.clone();
     tokio::task::spawn_blocking(move || {
         let result = collect_host_context(&*provider, &cmd.sources, max_bytes, cmd.allow_partial);
@@ -1011,7 +1047,9 @@ async fn submit_prompt(
     audio_player: &AudioPlayerHandle,
     text: &str,
 ) -> Result<(), String> {
-    submit_prompt_with_context(client, app, handsfree_proc, audio_player, text, None).await
+    app.cancel_context_capture();
+    let _ = submit_prompt_with_context(client, app, handsfree_proc, audio_player, text, None).await?;
+    Ok(())
 }
 
 async fn submit_prompt_with_context(
@@ -1021,10 +1059,10 @@ async fn submit_prompt_with_context(
     audio_player: &AudioPlayerHandle,
     text: &str,
     context: Option<HostContext>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if app.recording.is_some() {
         app.status_note = Some("Stop PTT recording before sending a text prompt".to_string());
-        return Ok(());
+        return Ok(false);
     }
     if let Some(proc) = handsfree_proc.as_mut() {
         proc.reset();
@@ -1065,7 +1103,7 @@ async fn submit_prompt_with_context(
         };
         return Err(format!("flush failed: {e}"));
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn toggle_ptt(
@@ -1116,6 +1154,7 @@ async fn toggle_ptt(
     if app.handsfree_enabled {
         disable_handsfree(app, handsfree_proc, frame_rx);
     }
+    app.cancel_context_capture();
     if let Some(prev) = app.active_trace_id.take() {
         app.mark_cancelled(prev.clone());
         let _ = publish_agent_cancel(client, &prev, CancelReason::NewInput).await;
@@ -1304,8 +1343,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut TuiApp, is_speaking: bool) {
     let input_title = if let Some(note) = &app.status_note {
         format!(" Input ({note}) ")
     } else {
-        " Enter: send | /clip /win /ocr /ctx | Ctrl+H /handsfree | Ctrl+R /ptt | Ctrl+S /stop | /quit "
-            .to_string()
+        HELP_BAR_TITLE.to_string()
     };
     let input_widget = Paragraph::new(format!("> {}", app.input))
         .block(Block::default().borders(Borders::ALL).title(input_title));
@@ -1426,15 +1464,92 @@ mod tests {
         app.push_user_message("019af000-0000-7000-8000-0000abcdef01".to_string(), "Oi".to_string());
         assert_eq!(format_entry_label(&app.entries[1]), "you [abcdef01]> ");
 
-        let seq1 = app.begin_context_capture();
+        let (seq1, flag1) = app.begin_context_capture();
         assert!(app.capturing_context);
+        assert!(!flag1.load(Ordering::Relaxed));
         app.cancel_context_capture();
+        assert!(flag1.load(Ordering::Relaxed));
         assert!(!app.capturing_context);
         assert!(!app.accept_context_capture(seq1));
 
-        let seq2 = app.begin_context_capture();
+        let (seq2, flag2) = app.begin_context_capture();
         assert!(!app.accept_context_capture(seq1));
         assert!(app.accept_context_capture(seq2));
+        assert!(!flag2.load(Ordering::Relaxed));
         assert!(!app.capturing_context);
+
+        assert!(
+            HELP_BAR_TITLE.chars().count() + 2 <= 80,
+            "help bar title must fit inside an 80-column terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_context_capture_delivers_mock_result_and_guards_pending_confirm() {
+        use crate::context::{ActiveWindowContext, ContextSource};
+
+        struct FakeProvider;
+        impl ContextProvider for FakeProvider {
+            fn capture_clipboard(&self) -> Result<String, String> {
+                Ok("TOP_SECRET_CLIP".to_string())
+            }
+            fn capture_active_window(&self) -> Result<ActiveWindowContext, String> {
+                Err("no window".to_string())
+            }
+            fn capture_ocr(&self) -> Result<String, String> {
+                Err("no ocr".to_string())
+            }
+        }
+
+        let mut app = TuiApp::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cmd = ContextCommand {
+            sources: vec![ContextSource::Clipboard, ContextSource::ActiveWindow],
+            prompt: "Resuma".to_string(),
+            allow_partial: true,
+        };
+        spawn_context_capture(&mut app, cmd, &tx, |_, _| Arc::new(FakeProvider));
+        let msg = rx.recv().await.expect("receive ContextCaptured");
+        match msg {
+            InternalMsg::ContextCaptured {
+                capture_seq,
+                prompt,
+                result,
+            } => {
+                assert!(app.accept_context_capture(capture_seq));
+                assert_eq!(prompt, "Resuma");
+                let (ctx, warns) = result.expect("partial capture ok");
+                assert_eq!(ctx.badge_label().as_deref(), Some("ctx:clip"));
+                assert_eq!(warns.len(), 1);
+                assert!(app.entries.is_empty());
+            }
+            _ => panic!("unexpected InternalMsg variant"),
+        }
+
+        // Pending Approval Gate blocks new context capture.
+        app.pending_confirms.push_back((
+            ConfirmRequest {
+                trace_id: "t-confirm".to_string(),
+                confirm_id: "c1".to_string(),
+                tool: "create_note".to_string(),
+                access: "write".to_string(),
+                arguments_pretty: "{}".to_string(),
+                timeout_sec: 30,
+                summary: "Create note".to_string(),
+            },
+            Instant::now(),
+        ));
+        let cmd2 = ContextCommand {
+            sources: vec![ContextSource::Clipboard],
+            prompt: "Test".to_string(),
+            allow_partial: false,
+        };
+        spawn_context_capture(&mut app, cmd2, &tx, |_, _| Arc::new(FakeProvider));
+        assert!(!app.capturing_context);
+        assert!(app
+            .status_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("approval gate"));
     }
 }

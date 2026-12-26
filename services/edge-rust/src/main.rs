@@ -24,8 +24,8 @@ use uuid::Uuid;
 use audio::{play_pcm_i16, play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE};
 use audio_queue::AudioPlayerHandle;
 use context::{
-    collect_host_context, max_context_field_bytes_from_env, parse_context_command, ContextSource,
-    HostContext, HostContextProvider, DEFAULT_CONTEXT_PROMPT,
+    collect_host_context, max_context_field_bytes_from_env, parse_context_command,
+    sanitize_error_detail, ContextSource, HostContext, HostContextProvider, DEFAULT_CONTEXT_PROMPT,
 };
 use events::{
     parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, CancelReason, Envelope,
@@ -68,10 +68,22 @@ where
 {
     let mut iter = args.into_iter().map(Into::into);
     let mut sources: Vec<ContextSource> = Vec::new();
+    let mut fixed_mode: Option<(&'static str, CliMode)> = None;
 
     while let Some(arg) = iter.next() {
+        if let Some((mode_flag, _)) = &fixed_mode {
+            return match arg.as_str() {
+                "--clip" | "--win" | "--ocr" => Err(format!(
+                    "--clip/--win/--ocr cannot be combined with {mode_flag}"
+                )),
+                other => Err(format!("unexpected argument after {mode_flag}: {other}")),
+            };
+        }
+
         match arg.as_str() {
-            "-h" | "--help" => return Ok(CliMode::Help),
+            "-h" | "--help" => {
+                fixed_mode = Some(("--help", CliMode::Help));
+            }
             "--clip" => push_unique_source(&mut sources, ContextSource::Clipboard),
             "--win" => push_unique_source(&mut sources, ContextSource::ActiveWindow),
             "--ocr" => push_unique_source(&mut sources, ContextSource::Ocr),
@@ -79,19 +91,19 @@ where
                 if !sources.is_empty() {
                     return Err("--clip/--win/--ocr cannot be combined with --tui (use /clip /win /ocr /ctx inside the TUI)".to_string());
                 }
-                return Ok(CliMode::Tui);
+                fixed_mode = Some(("--tui", CliMode::Tui));
             }
             "--ptt" => {
                 if !sources.is_empty() {
                     return Err("--clip/--win/--ocr cannot be combined with --ptt".to_string());
                 }
-                return Ok(CliMode::PushToTalk);
+                fixed_mode = Some(("--ptt", CliMode::PushToTalk));
             }
             "--handsfree" => {
                 if !sources.is_empty() {
                     return Err("--clip/--win/--ocr cannot be combined with --handsfree".to_string());
                 }
-                return Ok(CliMode::HandsFree);
+                fixed_mode = Some(("--handsfree", CliMode::HandsFree));
             }
             "--once" | "-p" => {
                 let mut prompt_parts: Vec<String> = Vec::new();
@@ -120,9 +132,10 @@ where
                     }
                     prompt_parts.push(token);
                 }
+                let has_explicit_prompt_arg = !prompt_parts.is_empty();
                 let joined = prompt_parts.join(" ").trim().to_string();
                 let prompt = if joined.is_empty() {
-                    if sources.is_empty() {
+                    if sources.is_empty() || has_explicit_prompt_arg {
                         return Err(format!("{arg} requires a non-empty prompt"));
                     }
                     DEFAULT_CONTEXT_PROMPT.to_string()
@@ -133,6 +146,10 @@ where
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+
+    if let Some((_, mode)) = fixed_mode {
+        return Ok(mode);
     }
 
     if !sources.is_empty() {
@@ -158,16 +175,18 @@ fn print_usage() {
            jarvis-edge --handsfree    Start continuous hands-free voice loop (VAD/Wake/Barge-in)\n  \
            jarvis-edge --ptt          Record one push-to-talk voice command and exit\n  \
            jarvis-edge --once <TEXT>  Send one text prompt and exit\n  \
-           jarvis-edge --clip --win --ocr --once <TEXT>\n                             \
-                                      Attach opt-in host context to a single --once request\n  \
-           jarvis-edge -p <TEXT>      Alias for --once\n  \
+           jarvis-edge --clip [--win] [--ocr] [--once [--] <TEXT>]\n                             \
+                                      Attach opt-in host context to a single request (default prompt if omitted;\n                             \
+                                      incompatible with --tui, --handsfree and --ptt)\n  \
+           jarvis-edge -p [--clip|--win|--ocr] <TEXT>\n                             \
+                                      Alias for --once\n  \
            jarvis-edge --help         Show this help message\n\n\
          ENV:\n  \
            NATS_URL                   NATS server URL (default: nats://127.0.0.1:4222)\n  \
            ML_GRPC_URL                ml-python gRPC URL (default: http://127.0.0.1:50051)\n  \
            AUDIO_PLAYBACK             Play TTS audio over speakers (default: true)\n  \
            RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)\n  \
-           MAX_CONTEXT_FIELD_BYTES    Max UTF-8 bytes per context field (default: 8192)\n  \
+           MAX_CONTEXT_FIELD_BYTES    Max UTF-8 bytes per context field (default: 8192, max: 262144)\n  \
            SILERO_VAD_MODEL_PATH      Optional path to silero_vad.onnx\n  \
            WAKE_MODEL_PATH            Optional path to wake word .onnx model\n  \
            ORT_DYLIB_PATH             Optional path to libonnxruntime.so\n  \
@@ -579,10 +598,11 @@ async fn play_tts_blocking(
 async fn capture_context_blocking(
     sources: Vec<ContextSource>,
     allow_partial: bool,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(HostContext, Vec<String>), String> {
     let max_bytes = max_context_field_bytes_from_env();
     tokio::task::spawn_blocking(move || {
-        let provider = HostContextProvider;
+        let provider = HostContextProvider::with_cancel(cancel, max_bytes);
         collect_host_context(&provider, &sources, max_bytes, allow_partial)
     })
     .await
@@ -817,7 +837,17 @@ async fn main() -> ExitCode {
             let captured_ctx = if sources.is_empty() {
                 None
             } else {
-                match capture_context_blocking(sources, false).await {
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let cap_res = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        eprintln!("cancelled.");
+                        hb_task.abort();
+                        return ExitCode::FAILURE;
+                    }
+                    res = capture_context_blocking(sources, false, Arc::clone(&cancel_flag)) => res,
+                };
+                match cap_res {
                     Ok((ctx, _)) => {
                         if let Some(badge) = ctx.badge_label() {
                             let trunc = if ctx.is_truncated() {
@@ -830,7 +860,7 @@ async fn main() -> ExitCode {
                         Some(ctx)
                     }
                     Err(err) => {
-                        eprintln!("error: {err}");
+                        eprintln!("error: {}", sanitize_error_detail(&err));
                         hb_task.abort();
                         return ExitCode::FAILURE;
                     }
@@ -957,7 +987,20 @@ async fn main() -> ExitCode {
                                 }
                                 let (prompt_to_send, context_to_send) =
                                     if let Some(cmd) = parse_context_command(trimmed) {
-                                        match capture_context_blocking(cmd.sources, cmd.allow_partial).await {
+                                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                                        let cap_res = tokio::select! {
+                                            _ = tokio::signal::ctrl_c() => {
+                                                cancel_flag.store(true, Ordering::Relaxed);
+                                                cancel_active_audio(&mut active_audio);
+                                                if let Some(tid) = last_trace_id.take() {
+                                                    let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                                }
+                                                println!("\nbye.");
+                                                break;
+                                            }
+                                            res = capture_context_blocking(cmd.sources, cmd.allow_partial, Arc::clone(&cancel_flag)) => res,
+                                        };
+                                        match cap_res {
                                             Ok((ctx, warnings)) => {
                                                 if let Some(badge) = ctx.badge_label() {
                                                     let trunc = if ctx.is_truncated() {
@@ -968,12 +1011,12 @@ async fn main() -> ExitCode {
                                                     println!("[context | {badge}{trunc}]");
                                                 }
                                                 for w in warnings {
-                                                    eprintln!("[context warning] {w}");
+                                                    eprintln!("[context warning] {}", sanitize_error_detail(&w));
                                                 }
                                                 (cmd.prompt, Some(ctx))
                                             }
                                             Err(err) => {
-                                                eprintln!("error: {err}");
+                                                eprintln!("error: {}", sanitize_error_detail(&err));
                                                 continue;
                                             }
                                         }
@@ -1087,10 +1130,36 @@ mod tests {
             }
         );
 
+        assert_eq!(parse_args_from::<[&str; 0], &str>([]).unwrap(), CliMode::Interactive);
+        assert_eq!(parse_args_from(["--help"]).unwrap(), CliMode::Help);
+        assert_eq!(parse_args_from(["-h"]).unwrap(), CliMode::Help);
+
+        assert_eq!(
+            parse_args_from(["--clip", "--clip", "--win", "--once", "Resuma", "isto"]).unwrap(),
+            CliMode::Once {
+                prompt: "Resuma isto".to_string(),
+                sources: vec![ContextSource::Clipboard, ContextSource::ActiveWindow],
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(["--once", "--", "--clip"]).unwrap(),
+            CliMode::Once {
+                prompt: "--clip".to_string(),
+                sources: vec![],
+            }
+        );
+
         assert!(parse_args_from(["--once"]).is_err());
+        assert!(parse_args_from(["--clip", "--once", ""]).is_err());
+        assert!(parse_args_from(["--clip", "--once", "   "]).is_err());
         assert!(parse_args_from(["--clip", "--tui"]).is_err());
+        assert!(parse_args_from(["--tui", "--clip"]).is_err());
         assert!(parse_args_from(["--ocr", "--handsfree"]).is_err());
+        assert!(parse_args_from(["--handsfree", "--ocr"]).is_err());
         assert!(parse_args_from(["--win", "--ptt"]).is_err());
+        assert!(parse_args_from(["--ptt", "--win"]).is_err());
+        assert!(parse_args_from(["--help", "--clip"]).is_err());
         assert!(parse_args_from(["--unknown"]).is_err());
     }
 }

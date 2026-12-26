@@ -259,11 +259,17 @@ func TestExtractInputText_WithAndWithoutContext(t *testing.T) {
 		t.Fatal("nil HostContext helpers must return empty/zero/false")
 	}
 
-	// 2. Explicit null context is also treated as absent.
+	// 2. Explicit null context is rejected per events.schema.json (only omitted context is valid).
 	nullCtx := NewEnvelope("t2", "ml-python/stt", PriorityNormal, map[string]any{"text": "voz", "context": nil, "language": "pt"})
-	text, hc, err = ExtractInputText(nullCtx)
+	if _, _, err := ExtractInputText(nullCtx); err == nil {
+		t.Fatal("expected explicit payload.context=null to be rejected")
+	}
+
+	// 2b. Omitted context with extra STT fields (ml-python compatibility) remains valid.
+	sttPlain := NewEnvelope("t2b", "ml-python/stt", PriorityNormal, map[string]any{"text": "voz", "language": "pt", "duration_ms": 1200})
+	text, hc, err = ExtractInputText(sttPlain)
 	if err != nil || text != "voz" || hc != nil {
-		t.Fatalf("expected null context to succeed cleanly, got text=%q hc=%+v err=%v", text, hc, err)
+		t.Fatalf("expected STT payload without context to succeed cleanly, got text=%q hc=%+v err=%v", text, hc, err)
 	}
 
 	// 3. Full context round-trip.
@@ -300,34 +306,91 @@ func TestExtractInputText_WithAndWithoutContext(t *testing.T) {
 	if !hc.IsTruncated() || len(hc.SourceList()) != 3 {
 		t.Fatalf("unexpected metadata: sources=%v truncated=%v", hc.SourceList(), hc.IsTruncated())
 	}
+	// SourceList returns a defensive copy.
+	copied := hc.SourceList()
+	copied[0] = "tampered"
+	if hc.Sources[0] != "clipboard" {
+		t.Fatalf("SourceList mutated backing slice: %+v", hc.Sources)
+	}
 
-	// 4. Defensive UTF-8 cap on oversized field.
+	// 3b. active_window with omitted workspace is valid.
+	noWsEnv := NewEnvelope("t-nows", "edge-rust/cli", PriorityNormal, map[string]any{
+		"text": "Janela",
+		"context": map[string]any{
+			"sources":       []string{"active_window"},
+			"active_window": map[string]any{"class": "firefox", "title": "Docs"},
+		},
+	})
+	_, noWsHC, err := ExtractInputText(noWsEnv)
+	if err != nil || noWsHC.ActiveWindow == nil || noWsHC.ActiveWindow.Workspace != "" {
+		t.Fatalf("expected active_window without workspace to succeed, got %+v err=%v", noWsHC, err)
+	}
+
+	// 4. Defensive UTF-8 cap on oversized fields (clipboard, ocr_text, active_window.*).
 	oversized := strings.Repeat("é", (maxServerContextFieldBytes/2)+10)
 	overEnv := NewEnvelope("t-over", "edge-rust/cli", PriorityNormal, map[string]any{
 		"text": "Analise",
 		"context": map[string]any{
-			"sources":   []string{"clipboard"},
+			"sources":   []string{"clipboard", "ocr", "active_window"},
 			"clipboard": oversized,
+			"ocr_text":  oversized,
+			"active_window": map[string]any{
+				"class":     oversized,
+				"title":     oversized,
+				"workspace": oversized,
+			},
 		},
 	})
 	_, overHC, err := ExtractInputText(overEnv)
 	if err != nil {
 		t.Fatalf("expected oversized valid UTF-8 to truncate, got %v", err)
 	}
-	if !overHC.IsTruncated() || len(overHC.Clipboard) > maxServerContextFieldBytes || !utf8.ValidString(overHC.Clipboard) {
-		t.Fatalf("expected valid UTF-8 truncation <= %d, got len=%d valid=%v trunc=%v",
-			maxServerContextFieldBytes, len(overHC.Clipboard), utf8.ValidString(overHC.Clipboard), overHC.IsTruncated())
+	for name, val := range map[string]string{
+		"clipboard": overHC.Clipboard,
+		"ocr_text":  overHC.OCRText,
+		"class":     overHC.ActiveWindow.Class,
+		"title":     overHC.ActiveWindow.Title,
+		"workspace": overHC.ActiveWindow.Workspace,
+	} {
+		if !overHC.IsTruncated() || len(val) > maxServerContextFieldBytes || !utf8.ValidString(val) {
+			t.Fatalf("%s failed UTF-8 cap: len=%d valid=%v trunc=%v", name, len(val), utf8.ValidString(val), overHC.IsTruncated())
+		}
 	}
 
-	// 5. Reject malformed context payloads.
+	if got, trunc := truncateUTF8Bytes("abc", 0); got != "" || !trunc {
+		t.Fatalf("expected truncateUTF8Bytes(abc, 0) = ('', true), got (%q, %v)", got, trunc)
+	}
+	if got, trunc := truncateUTF8Bytes(string([]byte{'a', 'z', 0x80, 'b'}), 2); got != "a" || !trunc {
+		t.Fatalf("expected invalid UTF-8 continuation byte to back up to rune start, got (%q, %v)", got, trunc)
+	}
+	if got, trunc := truncateUTF8Bytes("aé🚀z", 4); got != "aé" || !trunc {
+		t.Fatalf("expected multi-byte UTF-8 truncation at 'aé', got (%q, %v)", got, trunc)
+	}
+
+	// 5. Reject malformed, null, case-mismatched, and source-inconsistent context payloads.
 	invalidPayloads := []map[string]any{
+		{"text": "   ", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "ok"}},
 		{"text": "hi", "context": "bad"},
 		{"text": "hi", "context": map[string]any{}},
 		{"text": "hi", "context": map[string]any{"sources": []string{}}},
 		{"text": "hi", "context": map[string]any{"sources": []string{"webcam"}}},
-		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard", "clipboard"}}},
-		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "extra": true}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard", "clipboard"}, "clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "extra": true}},
+		{"text": "hi", "context": map[string]any{"SOURCES": []string{"clipboard"}, "clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "Clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "ocr_text": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "truncated": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "truncated": "yes"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "ocr_text": "y"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": "bad"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": []any{}}},
 		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty", "title": "v", "workspace": nil}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty", "title": "v", "extra": 1}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"CLASS": "kitty", "title": "v"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": 123, "title": "v"}}},
 	}
 	for _, p := range invalidPayloads {
 		badEnv := NewEnvelope("t-bad", "edge-rust/cli", PriorityNormal, p)

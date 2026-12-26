@@ -395,12 +395,56 @@ pub fn parse_input_text(bytes: &[u8]) -> Result<(Envelope, InputTextPayload), St
         .to_string();
 
     let context = match env.payload.get("context") {
-        None | Some(Value::Null) => None,
+        None => None,
+        Some(Value::Null) => {
+            return Err("input.text payload.context must be an object, not null".to_string());
+        }
         Some(value) => {
+            let ctx_obj = value
+                .as_object()
+                .ok_or_else(|| "input.text payload.context must be an object".to_string())?;
+            for (k, v) in ctx_obj {
+                if v.is_null() {
+                    return Err(format!("input.text payload.context.{k} must not be null"));
+                }
+            }
+            if let Some(win_val) = ctx_obj.get("active_window") {
+                let win_obj = win_val.as_object().ok_or_else(|| {
+                    "input.text payload.context.active_window must be an object".to_string()
+                })?;
+                for (k, v) in win_obj {
+                    if v.is_null() {
+                        return Err(format!(
+                            "input.text payload.context.active_window.{k} must not be null"
+                        ));
+                    }
+                }
+            }
             let ctx: HostContext = serde_json::from_value(value.clone())
                 .map_err(|err| format!("input.text invalid payload.context: {err}"))?;
             if ctx.sources.is_empty() {
                 return Err("input.text payload.context.sources must not be empty".to_string());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(ctx.sources.len());
+            for src in &ctx.sources {
+                if !seen.insert(*src) {
+                    return Err(format!(
+                        "input.text payload.context.sources contains duplicate entry: {:?}",
+                        src
+                    ));
+                }
+            }
+            let has_clip = seen.contains(&crate::context::ContextSource::Clipboard);
+            let has_win = seen.contains(&crate::context::ContextSource::ActiveWindow);
+            let has_ocr = seen.contains(&crate::context::ContextSource::Ocr);
+            if has_clip != ctx.clipboard.is_some()
+                || has_win != ctx.active_window.is_some()
+                || has_ocr != ctx.ocr_text.is_some()
+            {
+                return Err(
+                    "input.text payload.context fields must match payload.context.sources"
+                        .to_string(),
+                );
             }
             Some(ctx)
         }
@@ -850,8 +894,31 @@ mod tests {
             "timestamp": "2026-12-26T01:00:00Z",
             "source": "edge-rust/cli",
             "priority": "normal",
-            "payload": {"text": "oi", "context": {"sources": ["clipboard"], "extra": 1}}
+            "payload": {"text": "oi", "context": {"sources": ["clipboard"], "clipboard": "x", "extra": 1}}
         }"#;
         assert!(parse_input_text(unknown_ctx_field).is_err());
+
+        let none_ctx = Envelope::new_input_text_with_context("x", None);
+        assert!(!none_ctx.payload.contains_key("context"));
+
+        let invalid_cases: &[&[u8]] = &[
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"   "}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":null}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":"bad"}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard","clipboard"],"clipboard":"x"}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["webcam"]}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard"],"clipboard":null}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty"}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty","title":"v","workspace":null}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty","title":"v","extra":1}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard"],"ocr_text":"wrong"}}}"#,
+        ];
+        for raw in invalid_cases {
+            assert!(
+                parse_input_text(raw).is_err(),
+                "expected parse_input_text error for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }
