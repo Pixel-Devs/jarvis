@@ -7,7 +7,7 @@ description = "Native host CLI and audio edge client for Jarvis"
 [dependencies]
 async-nats = { version = "0.53", default-features = false, features = ["ring"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-cpal = "0.15"
+cpal = "0.18"
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures = "0.3"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
