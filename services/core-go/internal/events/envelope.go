@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -18,6 +19,12 @@ const (
 	SubjectAudioWake         = "jarvis.audio.wake"
 	SubjectAgentCancel       = "jarvis.agent.cancel"
 	SubjectSysStateCore      = "jarvis.sys.state.core-go"
+
+	ContextSourceClipboard    = "clipboard"
+	ContextSourceActiveWindow = "active_window"
+	ContextSourceOCR          = "ocr"
+
+	maxServerContextFieldBytes = 256 * 1024
 )
 
 // Priority represents the allowed priority levels in contracts/schemas/events.schema.json.
@@ -74,6 +81,75 @@ func DecodeAndValidate(data []byte) (Envelope, error) {
 	return env, nil
 }
 
+// ActiveWindowContext represents optional active window metadata captured on-demand on the host.
+type ActiveWindowContext struct {
+	Class     string `json:"class"`
+	Title     string `json:"title"`
+	Workspace string `json:"workspace,omitempty"`
+}
+
+// HostContext represents optional opt-in desktop context attached to jarvis.input.text.
+type HostContext struct {
+	Sources      []string             `json:"sources"`
+	Clipboard    string               `json:"clipboard,omitempty"`
+	ActiveWindow *ActiveWindowContext `json:"active_window,omitempty"`
+	OCRText      string               `json:"ocr_text,omitempty"`
+	Truncated    bool                 `json:"truncated,omitempty"`
+}
+
+// SourceList returns a defensive copy of attached context sources (never nil for JSON logs).
+func (hc *HostContext) SourceList() []string {
+	if hc == nil || len(hc.Sources) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(hc.Sources))
+	copy(out, hc.Sources)
+	return out
+}
+
+// ByteLen returns the total UTF-8 byte length across all captured context fields.
+func (hc *HostContext) ByteLen() int {
+	if hc == nil {
+		return 0
+	}
+	total := len(hc.Clipboard) + len(hc.OCRText)
+	if hc.ActiveWindow != nil {
+		total += len(hc.ActiveWindow.Class) + len(hc.ActiveWindow.Title) + len(hc.ActiveWindow.Workspace)
+	}
+	return total
+}
+
+// IsTruncated reports whether any field in the host context was truncated.
+func (hc *HostContext) IsTruncated() bool {
+	if hc == nil {
+		return false
+	}
+	return hc.Truncated
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return strings.Clone(s[:end]), true
+}
+
+func truncateForErr(s string, maxRunes int) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
 // ExtractText returns the trimmed non-empty payload["text"] field from an Envelope.
 func ExtractText(env Envelope) (string, error) {
 	raw, ok := env.Payload["text"]
@@ -89,6 +165,153 @@ func ExtractText(env Envelope) (string, error) {
 		return "", errors.New("payload.text must not be empty")
 	}
 	return trimmed, nil
+}
+
+// ExtractInputText extracts payload["text"] and optional validated payload["context"]
+// from a jarvis.input.text Envelope, matching contracts/schemas/events.schema.json strictly.
+func ExtractInputText(env Envelope) (string, *HostContext, error) {
+	text, err := ExtractText(env)
+	if err != nil {
+		return "", nil, err
+	}
+
+	rawCtx, exists := env.Payload["context"]
+	if !exists {
+		return text, nil, nil
+	}
+	if rawCtx == nil {
+		return "", nil, errors.New("payload.context must be an object, not null")
+	}
+
+	rawCtxMap, ok := rawCtx.(map[string]any)
+	if !ok {
+		return "", nil, errors.New("payload.context must be an object")
+	}
+
+	// Enforce case-sensitive schema keys and reject explicit JSON nulls on optional keys.
+	for k, v := range rawCtxMap {
+		switch k {
+		case "sources", "clipboard", "active_window", "ocr_text", "truncated":
+		default:
+			return "", nil, fmt.Errorf("unknown field %q in payload.context", truncateForErr(k, 48))
+		}
+		if v == nil {
+			return "", nil, fmt.Errorf("payload.context.%s must not be null", k)
+		}
+	}
+
+	if rawWin, hasWin := rawCtxMap["active_window"]; hasWin {
+		winMap, ok := rawWin.(map[string]any)
+		if !ok {
+			return "", nil, errors.New("payload.context.active_window must be an object")
+		}
+		for k, v := range winMap {
+			switch k {
+			case "class", "title", "workspace":
+			default:
+				return "", nil, fmt.Errorf("unknown field %q in payload.context.active_window", truncateForErr(k, 48))
+			}
+			if v == nil {
+				return "", nil, fmt.Errorf("payload.context.active_window.%s must not be null", k)
+			}
+		}
+	}
+
+	encoded, err := json.Marshal(rawCtxMap)
+	if err != nil {
+		return "", nil, fmt.Errorf("encode payload.context: %w", err)
+	}
+
+	type activeWindowDTO struct {
+		Class     *string `json:"class"`
+		Title     *string `json:"title"`
+		Workspace *string `json:"workspace"`
+	}
+	type hostContextDTO struct {
+		Sources      []string         `json:"sources"`
+		Clipboard    *string          `json:"clipboard"`
+		ActiveWindow *activeWindowDTO `json:"active_window"`
+		OCRText      *string          `json:"ocr_text"`
+		Truncated    *bool            `json:"truncated"`
+	}
+
+	var dto hostContextDTO
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&dto); err != nil {
+		return "", nil, fmt.Errorf("decode payload.context: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return "", nil, errors.New("unexpected trailing data in payload.context")
+	}
+
+	if len(dto.Sources) == 0 {
+		return "", nil, errors.New("payload.context.sources must be a non-empty array")
+	}
+	seen := make(map[string]struct{}, len(dto.Sources))
+	sources := make([]string, 0, len(dto.Sources))
+	for _, src := range dto.Sources {
+		switch src {
+		case ContextSourceClipboard, ContextSourceActiveWindow, ContextSourceOCR:
+		default:
+			return "", nil, fmt.Errorf("invalid payload.context.sources entry %q", truncateForErr(src, 48))
+		}
+		if _, dup := seen[src]; dup {
+			return "", nil, fmt.Errorf("duplicate payload.context.sources entry %q", src)
+		}
+		seen[src] = struct{}{}
+		sources = append(sources, src)
+	}
+
+	// Enforce consistency between declared sources and populated fields.
+	if _, hasClip := seen[ContextSourceClipboard]; hasClip != (dto.Clipboard != nil) {
+		return "", nil, errors.New("payload.context.clipboard presence must match payload.context.sources")
+	}
+	if _, hasWin := seen[ContextSourceActiveWindow]; hasWin != (dto.ActiveWindow != nil) {
+		return "", nil, errors.New("payload.context.active_window presence must match payload.context.sources")
+	}
+	if _, hasOCR := seen[ContextSourceOCR]; hasOCR != (dto.OCRText != nil) {
+		return "", nil, errors.New("payload.context.ocr_text presence must match payload.context.sources")
+	}
+
+	hc := &HostContext{
+		Sources: sources,
+	}
+	if dto.Truncated != nil {
+		hc.Truncated = *dto.Truncated
+	}
+
+	if dto.Clipboard != nil {
+		val, trunc := truncateUTF8Bytes(*dto.Clipboard, maxServerContextFieldBytes)
+		hc.Clipboard = val
+		hc.Truncated = hc.Truncated || trunc
+	}
+	if dto.OCRText != nil {
+		val, trunc := truncateUTF8Bytes(*dto.OCRText, maxServerContextFieldBytes)
+		hc.OCRText = val
+		hc.Truncated = hc.Truncated || trunc
+	}
+	if dto.ActiveWindow != nil {
+		if dto.ActiveWindow.Class == nil || dto.ActiveWindow.Title == nil {
+			return "", nil, errors.New("payload.context.active_window requires string class and title")
+		}
+		cls, cTrunc := truncateUTF8Bytes(*dto.ActiveWindow.Class, maxServerContextFieldBytes)
+		title, tTrunc := truncateUTF8Bytes(*dto.ActiveWindow.Title, maxServerContextFieldBytes)
+		ws := ""
+		if dto.ActiveWindow.Workspace != nil {
+			var wTrunc bool
+			ws, wTrunc = truncateUTF8Bytes(*dto.ActiveWindow.Workspace, maxServerContextFieldBytes)
+			hc.Truncated = hc.Truncated || wTrunc
+		}
+		hc.Truncated = hc.Truncated || cTrunc || tTrunc
+		hc.ActiveWindow = &ActiveWindowContext{
+			Class:     cls,
+			Title:     title,
+			Workspace: ws,
+		}
+	}
+
+	return text, hc, nil
 }
 
 // CancelPayload represents a validated jarvis.agent.cancel payload.

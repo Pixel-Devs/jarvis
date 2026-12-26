@@ -123,6 +123,48 @@
         "reason": { "type": "string", "enum": ["barge_in", "user_stop", "new_input"] }
       },
       "additionalProperties": true
+    },
+    "ActiveWindowContext": {
+      "type": "object",
+      "description": "Metadados da janela ativa capturada sob demanda no host (Hyprland/Wayland ou fallback X11).",
+      "required": ["class", "title"],
+      "properties": {
+        "class": { "type": "string" },
+        "title": { "type": "string" },
+        "workspace": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "HostContext": {
+      "type": "object",
+      "description": "Contexto opcional de desktop capturado explicitamente (100% opt-in) pelo edge-rust no turno.",
+      "required": ["sources"],
+      "properties": {
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["clipboard", "active_window", "ocr"]
+          }
+        },
+        "clipboard": { "type": "string" },
+        "active_window": { "$ref": "#/$defs/ActiveWindowContext" },
+        "ocr_text": { "type": "string" },
+        "truncated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "InputTextPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.input.text (retrocompatível com eventos sem context e campos extras do STT).",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string", "minLength": 1 },
+        "context": { "$ref": "#/$defs/HostContext" }
+      },
+      "additionalProperties": true
     }
   }
 }

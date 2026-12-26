@@ -1,5 +1,6 @@
 mod audio;
 mod audio_queue;
+mod context;
 mod events;
 mod grpc_client;
 mod handsfree;
@@ -22,6 +23,10 @@ use uuid::Uuid;
 
 use audio::{play_pcm_i16, play_wake_beep_async, ContinuousInputStream, RecordingSession, TARGET_SAMPLE_RATE};
 use audio_queue::AudioPlayerHandle;
+use context::{
+    collect_host_context, max_context_field_bytes_from_env, parse_context_command,
+    sanitize_error_detail, ContextSource, HostContext, HostContextProvider, DEFAULT_CONTEXT_PROMPT,
+};
 use events::{
     parse_agent_response, parse_audio_play, AgentReply, AudioPlayMeta, CancelReason, Envelope,
     WakeEngineKind, SUBJECT_AGENT_CANCEL, SUBJECT_AGENT_RESPONSE, SUBJECT_AUDIO_PLAY,
@@ -37,54 +42,151 @@ pub struct AudioPlayEvent {
     pub meta: AudioPlayMeta,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum CliMode {
     Help,
-    Once(String),
+    Once {
+        prompt: String,
+        sources: Vec<ContextSource>,
+    },
     PushToTalk,
     HandsFree,
     Interactive,
     Tui,
 }
 
-fn parse_args() -> Result<CliMode, String> {
-    let mut args = std::env::args().skip(1);
-    let Some(first) = args.next() else {
-        return Ok(CliMode::Interactive);
-    };
-
-    match first.as_str() {
-        "-h" | "--help" => Ok(CliMode::Help),
-        "--tui" => Ok(CliMode::Tui),
-        "--ptt" => Ok(CliMode::PushToTalk),
-        "--handsfree" => Ok(CliMode::HandsFree),
-        "--once" | "-p" => {
-            let rest: Vec<String> = args.collect();
-            let prompt = rest.join(" ").trim().to_string();
-            if prompt.is_empty() {
-                return Err(format!("{first} requires a non-empty prompt"));
-            }
-            Ok(CliMode::Once(prompt))
-        }
-        other => Err(format!("unknown argument: {other}")),
+fn push_unique_source(sources: &mut Vec<ContextSource>, src: ContextSource) {
+    if !sources.contains(&src) {
+        sources.push(src);
     }
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<CliMode, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let mut sources: Vec<ContextSource> = Vec::new();
+    let mut fixed_mode: Option<(&'static str, CliMode)> = None;
+
+    while let Some(arg) = iter.next() {
+        if let Some((mode_flag, _)) = &fixed_mode {
+            return match arg.as_str() {
+                "--clip" | "--win" | "--ocr" => Err(format!(
+                    "--clip/--win/--ocr cannot be combined with {mode_flag}"
+                )),
+                other => Err(format!("unexpected argument after {mode_flag}: {other}")),
+            };
+        }
+
+        match arg.as_str() {
+            "-h" | "--help" => {
+                fixed_mode = Some(("--help", CliMode::Help));
+            }
+            "--clip" => push_unique_source(&mut sources, ContextSource::Clipboard),
+            "--win" => push_unique_source(&mut sources, ContextSource::ActiveWindow),
+            "--ocr" => push_unique_source(&mut sources, ContextSource::Ocr),
+            "--tui" => {
+                if !sources.is_empty() {
+                    return Err("--clip/--win/--ocr cannot be combined with --tui (use /clip /win /ocr /ctx inside the TUI)".to_string());
+                }
+                fixed_mode = Some(("--tui", CliMode::Tui));
+            }
+            "--ptt" => {
+                if !sources.is_empty() {
+                    return Err("--clip/--win/--ocr cannot be combined with --ptt".to_string());
+                }
+                fixed_mode = Some(("--ptt", CliMode::PushToTalk));
+            }
+            "--handsfree" => {
+                if !sources.is_empty() {
+                    return Err("--clip/--win/--ocr cannot be combined with --handsfree".to_string());
+                }
+                fixed_mode = Some(("--handsfree", CliMode::HandsFree));
+            }
+            "--once" | "-p" => {
+                let mut prompt_parts: Vec<String> = Vec::new();
+                let mut accepting_flags = true;
+                for token in iter {
+                    if accepting_flags {
+                        match token.as_str() {
+                            "--clip" => {
+                                push_unique_source(&mut sources, ContextSource::Clipboard);
+                                continue;
+                            }
+                            "--win" => {
+                                push_unique_source(&mut sources, ContextSource::ActiveWindow);
+                                continue;
+                            }
+                            "--ocr" => {
+                                push_unique_source(&mut sources, ContextSource::Ocr);
+                                continue;
+                            }
+                            "--" => {
+                                accepting_flags = false;
+                                continue;
+                            }
+                            _ => accepting_flags = false,
+                        }
+                    }
+                    prompt_parts.push(token);
+                }
+                let has_explicit_prompt_arg = !prompt_parts.is_empty();
+                let joined = prompt_parts.join(" ").trim().to_string();
+                let prompt = if joined.is_empty() {
+                    if sources.is_empty() || has_explicit_prompt_arg {
+                        return Err(format!("{arg} requires a non-empty prompt"));
+                    }
+                    DEFAULT_CONTEXT_PROMPT.to_string()
+                } else {
+                    joined
+                };
+                return Ok(CliMode::Once { prompt, sources });
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    if let Some((_, mode)) = fixed_mode {
+        return Ok(mode);
+    }
+
+    if !sources.is_empty() {
+        return Ok(CliMode::Once {
+            prompt: DEFAULT_CONTEXT_PROMPT.to_string(),
+            sources,
+        });
+    }
+
+    Ok(CliMode::Interactive)
+}
+
+fn parse_args() -> Result<CliMode, String> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 fn print_usage() {
     println!(
         "jarvis-edge — native host CLI, TUI and push-to-talk audio edge for Jarvis\n\n\
          USAGE:\n  \
-           jarvis-edge                Start interactive REPL (/ptt for voice, /stop to mute, /quit to exit)\n  \
+           jarvis-edge                Start interactive REPL (/clip /win /ocr /ctx, /ptt, /stop, /quit)\n  \
            jarvis-edge --tui          Start interactive ratatui TUI with live service status\n  \
            jarvis-edge --handsfree    Start continuous hands-free voice loop (VAD/Wake/Barge-in)\n  \
            jarvis-edge --ptt          Record one push-to-talk voice command and exit\n  \
            jarvis-edge --once <TEXT>  Send one text prompt and exit\n  \
-           jarvis-edge -p <TEXT>      Alias for --once\n  \
+           jarvis-edge --clip [--win] [--ocr] [--once [--] <TEXT>]\n                             \
+                                      Attach opt-in host context to a single request (default prompt if omitted;\n                             \
+                                      incompatible with --tui, --handsfree and --ptt)\n  \
+           jarvis-edge -p [--clip|--win|--ocr] <TEXT>\n                             \
+                                      Alias for --once\n  \
            jarvis-edge --help         Show this help message\n\n\
          ENV:\n  \
            NATS_URL                   NATS server URL (default: nats://127.0.0.1:4222)\n  \
            ML_GRPC_URL                ml-python gRPC URL (default: http://127.0.0.1:50051)\n  \
            AUDIO_PLAYBACK             Play TTS audio over speakers (default: true)\n  \
            RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)\n  \
+           MAX_CONTEXT_FIELD_BYTES    Max UTF-8 bytes per context field (default: 8192, max: 262144)\n  \
            SILERO_VAD_MODEL_PATH      Optional path to silero_vad.onnx\n  \
            WAKE_MODEL_PATH            Optional path to wake word .onnx model\n  \
            ORT_DYLIB_PATH             Optional path to libonnxruntime.so\n  \
@@ -493,6 +595,20 @@ async fn play_tts_blocking(
     }
 }
 
+async fn capture_context_blocking(
+    sources: Vec<ContextSource>,
+    allow_partial: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<(HostContext, Vec<String>), String> {
+    let max_bytes = max_context_field_bytes_from_env();
+    tokio::task::spawn_blocking(move || {
+        let provider = HostContextProvider::with_cancel(cancel, max_bytes);
+        collect_host_context(&provider, &sources, max_bytes, allow_partial)
+    })
+    .await
+    .map_err(|e| format!("context capture task failed: {e}"))?
+}
+
 async fn send_text_and_wait_with_env(
     client: &async_nats::Client,
     resp_sub: &mut Subscriber,
@@ -515,15 +631,6 @@ async fn send_text_and_wait_with_env(
     eprintln!("[thinking | trace={trace_id}] ...");
     let reply = wait_for_agent_reply(resp_sub, &trace_id, timeout).await?;
     Ok((trace_id, reply))
-}
-
-async fn send_text_and_wait(
-    client: &async_nats::Client,
-    resp_sub: &mut Subscriber,
-    prompt: &str,
-    timeout: Duration,
-) -> Result<(String, AgentReply), String> {
-    send_text_and_wait_with_env(client, resp_sub, Envelope::new_input_text(prompt), timeout).await
 }
 
 async fn run_push_to_talk_with_trace(
@@ -666,7 +773,7 @@ async fn main() -> ExitCode {
         CliMode::Tui => "tui",
         CliMode::HandsFree => "handsfree",
         CliMode::PushToTalk => "ptt",
-        CliMode::Once(_) => "once",
+        CliMode::Once { .. } => "once",
         CliMode::Interactive => "repl",
         CliMode::Help => "help",
     };
@@ -726,8 +833,44 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        CliMode::Once(prompt) => {
-            match send_text_and_wait(&client, &mut resp_sub, &prompt, timeout).await {
+        CliMode::Once { prompt, sources } => {
+            let captured_ctx = if sources.is_empty() {
+                None
+            } else {
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let cap_res = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        eprintln!("cancelled.");
+                        hb_task.abort();
+                        return ExitCode::FAILURE;
+                    }
+                    res = capture_context_blocking(sources, false, Arc::clone(&cancel_flag)) => res,
+                };
+                match cap_res {
+                    Ok((ctx, _)) => {
+                        if let Some(badge) = ctx.badge_label() {
+                            let trunc = if ctx.is_truncated() {
+                                " | truncated"
+                            } else {
+                                ""
+                            };
+                            eprintln!("[context | {badge}{trunc}]");
+                        }
+                        Some(ctx)
+                    }
+                    Err(err) => {
+                        eprintln!("error: {}", sanitize_error_detail(&err));
+                        hb_task.abort();
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let env = match captured_ctx {
+                Some(ctx) => Envelope::new_input_text_with_context(&prompt, Some(ctx)),
+                None => Envelope::new_input_text(&prompt),
+            };
+            match send_text_and_wait_with_env(&client, &mut resp_sub, env, timeout).await {
                 Ok((trace_id, reply)) => {
                     print_reply(&trace_id, &reply);
                     if reply.error.is_some() {
@@ -765,7 +908,7 @@ async fn main() -> ExitCode {
         }
         CliMode::Interactive => {
             println!(
-                "Jarvis Edge CLI connected to {nats_url} (gRPC: {grpc_url}). Commands: /ptt (voice), /stop (mute), /quit."
+                "Jarvis Edge CLI connected to {nats_url} (gRPC: {grpc_url}). Commands: /clip /win /ocr /ctx, /ptt (voice), /stop (mute), /quit."
             );
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut active_audio: Option<Arc<AtomicBool>> = None;
@@ -842,16 +985,53 @@ async fn main() -> ExitCode {
                                     }
                                     continue;
                                 }
-                                if trimmed.starts_with('/') {
-                                    println!("Unknown command {trimmed:?}. Commands: /ptt (voice), /stop (stop audio), /quit.");
-                                    continue;
-                                }
+                                let (prompt_to_send, context_to_send) =
+                                    if let Some(cmd) = parse_context_command(trimmed) {
+                                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                                        let cap_res = tokio::select! {
+                                            _ = tokio::signal::ctrl_c() => {
+                                                cancel_flag.store(true, Ordering::Relaxed);
+                                                cancel_active_audio(&mut active_audio);
+                                                if let Some(tid) = last_trace_id.take() {
+                                                    let _ = publish_agent_cancel(&client, &tid, CancelReason::UserStop).await;
+                                                }
+                                                println!("\nbye.");
+                                                break;
+                                            }
+                                            res = capture_context_blocking(cmd.sources, cmd.allow_partial, Arc::clone(&cancel_flag)) => res,
+                                        };
+                                        match cap_res {
+                                            Ok((ctx, warnings)) => {
+                                                if let Some(badge) = ctx.badge_label() {
+                                                    let trunc = if ctx.is_truncated() {
+                                                        " | truncated"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    println!("[context | {badge}{trunc}]");
+                                                }
+                                                for w in warnings {
+                                                    eprintln!("[context warning] {}", sanitize_error_detail(&w));
+                                                }
+                                                (cmd.prompt, Some(ctx))
+                                            }
+                                            Err(err) => {
+                                                eprintln!("error: {}", sanitize_error_detail(&err));
+                                                continue;
+                                            }
+                                        }
+                                    } else if trimmed.starts_with('/') {
+                                        println!("Unknown command {trimmed:?}. Commands: /clip /win /ocr /ctx, /ptt (voice), /stop (stop audio), /quit.");
+                                        continue;
+                                    } else {
+                                        (trimmed.to_string(), None)
+                                    };
 
                                 cancel_active_audio(&mut active_audio);
                                 if let Some(tid) = last_trace_id.take() {
                                     let _ = publish_agent_cancel(&client, &tid, CancelReason::NewInput).await;
                                 }
-                                let req_env = Envelope::new_input_text(trimmed);
+                                let req_env = Envelope::new_input_text_with_context(&prompt_to_send, context_to_send);
                                 let req_trace_id = req_env.trace_id.clone();
                                 let audio_rx = audio_tx.subscribe();
                                 tokio::select! {
@@ -905,4 +1085,81 @@ async fn main() -> ExitCode {
 
     hb_task.abort();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_context_flags_and_rejects_invalid_combinations() {
+        assert_eq!(parse_args_from(["--once", "hello"]).unwrap(), CliMode::Once {
+            prompt: "hello".to_string(),
+            sources: vec![],
+        });
+
+        assert_eq!(
+            parse_args_from(["--clip", "--win", "--once", "Resuma", "isto"]).unwrap(),
+            CliMode::Once {
+                prompt: "Resuma isto".to_string(),
+                sources: vec![ContextSource::Clipboard, ContextSource::ActiveWindow],
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(["-p", "--ocr", "--clip", "Explique"]).unwrap(),
+            CliMode::Once {
+                prompt: "Explique".to_string(),
+                sources: vec![ContextSource::Ocr, ContextSource::Clipboard],
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(["--clip"]).unwrap(),
+            CliMode::Once {
+                prompt: DEFAULT_CONTEXT_PROMPT.to_string(),
+                sources: vec![ContextSource::Clipboard],
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(["--once", "--win"]).unwrap(),
+            CliMode::Once {
+                prompt: DEFAULT_CONTEXT_PROMPT.to_string(),
+                sources: vec![ContextSource::ActiveWindow],
+            }
+        );
+
+        assert_eq!(parse_args_from::<[&str; 0], &str>([]).unwrap(), CliMode::Interactive);
+        assert_eq!(parse_args_from(["--help"]).unwrap(), CliMode::Help);
+        assert_eq!(parse_args_from(["-h"]).unwrap(), CliMode::Help);
+
+        assert_eq!(
+            parse_args_from(["--clip", "--clip", "--win", "--once", "Resuma", "isto"]).unwrap(),
+            CliMode::Once {
+                prompt: "Resuma isto".to_string(),
+                sources: vec![ContextSource::Clipboard, ContextSource::ActiveWindow],
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(["--once", "--", "--clip"]).unwrap(),
+            CliMode::Once {
+                prompt: "--clip".to_string(),
+                sources: vec![],
+            }
+        );
+
+        assert!(parse_args_from(["--once"]).is_err());
+        assert!(parse_args_from(["--clip", "--once", ""]).is_err());
+        assert!(parse_args_from(["--clip", "--once", "   "]).is_err());
+        assert!(parse_args_from(["--clip", "--tui"]).is_err());
+        assert!(parse_args_from(["--tui", "--clip"]).is_err());
+        assert!(parse_args_from(["--ocr", "--handsfree"]).is_err());
+        assert!(parse_args_from(["--handsfree", "--ocr"]).is_err());
+        assert!(parse_args_from(["--win", "--ptt"]).is_err());
+        assert!(parse_args_from(["--ptt", "--win"]).is_err());
+        assert!(parse_args_from(["--help", "--clip"]).is_err());
+        assert!(parse_args_from(["--unknown"]).is_err());
+    }
 }

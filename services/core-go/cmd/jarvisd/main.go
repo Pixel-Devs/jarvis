@@ -166,16 +166,19 @@ func main() {
 			return
 		}
 
-		userText, textErr := events.ExtractText(env)
+		userText, hostCtx, textErr := events.ExtractInputText(env)
 		if textErr != nil {
-			logger.Warn("rejected envelope without valid text", "trace_id", env.TraceID, "error", textErr)
+			logger.Warn("rejected envelope without valid text or context", "trace_id", env.TraceID, "error", textErr)
 			return
 		}
 
+		ctxAttrs := hostContextLogAttrs(hostCtx)
 		logger.Info("received input text",
-			"trace_id", env.TraceID,
-			"source", env.Source,
-			"priority", env.Priority,
+			append([]any{
+				"trace_id", env.TraceID,
+				"source", env.Source,
+				"priority", env.Priority,
+			}, ctxAttrs...)...,
 		)
 
 		shutdownMu.Lock()
@@ -191,16 +194,18 @@ func main() {
 		baseCtx, baseCancel := context.WithCancel(rootCtx)
 		unregister := tracker.Register(env.TraceID, baseCancel)
 
-		go func(e events.Envelope, text string) {
+		go func(e events.Envelope, text string, hCtx *events.HostContext) {
 			defer func() {
 				unregister()
 				baseCancel()
 				wg.Done()
 			}()
 
+			hCtxAttrs := hostContextLogAttrs(hCtx)
+
 			if baseCtx.Err() != nil {
 				if errors.Is(baseCtx.Err(), context.Canceled) {
-					logger.Info("agent request cancelled before dispatch", "trace_id", e.TraceID)
+					logger.Info("agent request cancelled before dispatch", append([]any{"trace_id", e.TraceID}, hCtxAttrs...)...)
 				}
 				return
 			}
@@ -210,7 +215,7 @@ func main() {
 				defer func() { <-sem }()
 			case <-baseCtx.Done():
 				if errors.Is(baseCtx.Err(), context.Canceled) {
-					logger.Info("agent request cancelled while queued", "trace_id", e.TraceID)
+					logger.Info("agent request cancelled while queued", append([]any{"trace_id", e.TraceID}, hCtxAttrs...)...)
 				}
 				return
 			}
@@ -222,7 +227,7 @@ func main() {
 			reqCtx, timeoutCancel := context.WithTimeout(baseCtx, reqTimeout)
 			defer timeoutCancel()
 
-			res, handleErr := orch.HandleTextStream(reqCtx, e.TraceID, text, func(seq int, sentence, chunkModel string, iterations int) {
+			res, handleErr := orch.HandleTextStreamWithContext(reqCtx, e.TraceID, text, hCtx, func(seq int, sentence, chunkModel string, iterations int) {
 				if reqCtx.Err() != nil {
 					return
 				}
@@ -251,51 +256,30 @@ func main() {
 			}
 
 			cacheHitRatio := math.Round(res.CacheHitRatio*10000) / 10000
+			finOpsAttrs := append([]any{
+				"trace_id", e.TraceID,
+				"model", model,
+				"iterations", res.Iterations,
+				"chunks", res.NextSeq,
+				"prompt_tokens", res.Usage.PromptTokens,
+				"completion_tokens", res.Usage.CompletionTokens,
+				"total_tokens", res.Usage.TotalTokens,
+				"cached_tokens", res.CachedTokens,
+				"cache_hit_ratio", cacheHitRatio,
+				"ttft_ms", res.TTFTMs,
+			}, hCtxAttrs...)
+
 			if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(handleErr, context.Canceled) {
-				logger.Info("agent request cancelled cleanly",
-					"trace_id", e.TraceID,
-					"model", model,
-					"iterations", res.Iterations,
-					"chunks", res.NextSeq,
-					"prompt_tokens", res.Usage.PromptTokens,
-					"completion_tokens", res.Usage.CompletionTokens,
-					"total_tokens", res.Usage.TotalTokens,
-					"cached_tokens", res.CachedTokens,
-					"cache_hit_ratio", cacheHitRatio,
-					"ttft_ms", res.TTFTMs,
-				)
+				logger.Info("agent request cancelled cleanly", finOpsAttrs...)
 				return
 			}
 
 			var outEnv events.Envelope
 			if handleErr != nil {
-				logger.Error("failed to process input text",
-					"trace_id", e.TraceID,
-					"model", model,
-					"iterations", res.Iterations,
-					"chunks", res.NextSeq,
-					"prompt_tokens", res.Usage.PromptTokens,
-					"completion_tokens", res.Usage.CompletionTokens,
-					"total_tokens", res.Usage.TotalTokens,
-					"cached_tokens", res.CachedTokens,
-					"cache_hit_ratio", cacheHitRatio,
-					"ttft_ms", res.TTFTMs,
-					"error", handleErr,
-				)
+				logger.Error("failed to process input text", append(finOpsAttrs, "error", handleErr)...)
 				outEnv = events.NewResponseFinal(e.TraceID, "", model, res.NextSeq, res.Iterations, usagePayload, handleErr.Error())
 			} else {
-				logger.Info("publishing agent response",
-					"trace_id", e.TraceID,
-					"model", model,
-					"iterations", res.Iterations,
-					"chunks", res.NextSeq,
-					"prompt_tokens", res.Usage.PromptTokens,
-					"completion_tokens", res.Usage.CompletionTokens,
-					"total_tokens", res.Usage.TotalTokens,
-					"cached_tokens", res.CachedTokens,
-					"cache_hit_ratio", cacheHitRatio,
-					"ttft_ms", res.TTFTMs,
-				)
+				logger.Info("publishing agent response", finOpsAttrs...)
 				outEnv = events.NewResponseFinal(e.TraceID, res.RemainingText, model, res.NextSeq, res.Iterations, usagePayload, "")
 			}
 
@@ -308,7 +292,7 @@ func main() {
 			if pubErr := nc.Publish(events.SubjectAgentResponse, payload); pubErr != nil {
 				logger.Error("failed to publish agent response", "trace_id", e.TraceID, "error", pubErr)
 			}
-		}(env, userText)
+		}(env, userText, hostCtx)
 	})
 	if err != nil {
 		logger.Error("failed to subscribe to nats subject", "subject", events.SubjectInputText, "error", err)
@@ -381,5 +365,15 @@ func publishSysState(nc *nats.Conn, logger *slog.Logger, cfg config.Config, mcpT
 	}
 	if err := nc.Publish(events.SubjectSysStateCore, data); err != nil {
 		logger.Warn("failed to publish sys state", "error", err)
+	}
+}
+
+// hostContextLogAttrs emits only privacy-safe metadata for structured JSON logs,
+// never raw clipboard, active window title, or OCR contents.
+func hostContextLogAttrs(hc *events.HostContext) []any {
+	return []any{
+		"context_sources", hc.SourceList(),
+		"context_bytes", hc.ByteLen(),
+		"context_truncated", hc.IsTruncated(),
 	}
 }

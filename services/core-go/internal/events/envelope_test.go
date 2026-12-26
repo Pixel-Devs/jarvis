@@ -2,7 +2,9 @@ package events
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDecodeAndValidate_Valid(t *testing.T) {
@@ -239,6 +241,161 @@ func TestExtractCancel(t *testing.T) {
 		env := NewEnvelope("evt-bad", "edge-rust/tui", PriorityHigh, payload)
 		if _, err := ExtractCancel(env); err == nil {
 			t.Fatalf("expected ExtractCancel error for payload %+v", payload)
+		}
+	}
+}
+
+func TestExtractInputText_WithAndWithoutContext(t *testing.T) {
+	// 1. Backward compatibility: missing context.
+	plain := NewEnvelope("t1", "edge-rust/cli", PriorityNormal, map[string]any{"text": "  hello  "})
+	text, hc, err := ExtractInputText(plain)
+	if err != nil {
+		t.Fatalf("expected valid plain input, got %v", err)
+	}
+	if text != "hello" || hc != nil {
+		t.Fatalf("unexpected plain extraction: text=%q hc=%+v", text, hc)
+	}
+	if len(hc.SourceList()) != 0 || hc.ByteLen() != 0 || hc.IsTruncated() {
+		t.Fatal("nil HostContext helpers must return empty/zero/false")
+	}
+
+	// 2. Explicit null context is rejected per events.schema.json (only omitted context is valid).
+	nullCtx := NewEnvelope("t2", "ml-python/stt", PriorityNormal, map[string]any{"text": "voz", "context": nil, "language": "pt"})
+	if _, _, err := ExtractInputText(nullCtx); err == nil {
+		t.Fatal("expected explicit payload.context=null to be rejected")
+	}
+
+	// 2b. Omitted context with extra STT fields (ml-python compatibility) remains valid.
+	sttPlain := NewEnvelope("t2b", "ml-python/stt", PriorityNormal, map[string]any{"text": "voz", "language": "pt", "duration_ms": 1200})
+	text, hc, err = ExtractInputText(sttPlain)
+	if err != nil || text != "voz" || hc != nil {
+		t.Fatalf("expected STT payload without context to succeed cleanly, got text=%q hc=%+v err=%v", text, hc, err)
+	}
+
+	// 3. Full context round-trip.
+	raw := []byte(`{
+		"trace_id": "019af000-0000-7000-8000-000000000500",
+		"timestamp": "2026-12-26T01:00:00Z",
+		"source": "edge-rust/cli",
+		"priority": "normal",
+		"payload": {
+			"text": "Explique",
+			"context": {
+				"sources": ["clipboard", "active_window", "ocr"],
+				"clipboard": "abc",
+				"active_window": {"class": "kitty", "title": "vim", "workspace": "2"},
+				"ocr_text": "ERR",
+				"truncated": true
+			}
+		}
+	}`)
+	env, err := DecodeAndValidate(raw)
+	if err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	text, hc, err = ExtractInputText(env)
+	if err != nil {
+		t.Fatalf("ExtractInputText failed: %v", err)
+	}
+	if text != "Explique" || hc == nil {
+		t.Fatalf("unexpected text/hc: %q %+v", text, hc)
+	}
+	if hc.ByteLen() != len("abc")+len("kitty")+len("vim")+len("2")+len("ERR") {
+		t.Fatalf("unexpected ByteLen: %d", hc.ByteLen())
+	}
+	if !hc.IsTruncated() || len(hc.SourceList()) != 3 {
+		t.Fatalf("unexpected metadata: sources=%v truncated=%v", hc.SourceList(), hc.IsTruncated())
+	}
+	// SourceList returns a defensive copy.
+	copied := hc.SourceList()
+	copied[0] = "tampered"
+	if hc.Sources[0] != "clipboard" {
+		t.Fatalf("SourceList mutated backing slice: %+v", hc.Sources)
+	}
+
+	// 3b. active_window with omitted workspace is valid.
+	noWsEnv := NewEnvelope("t-nows", "edge-rust/cli", PriorityNormal, map[string]any{
+		"text": "Janela",
+		"context": map[string]any{
+			"sources":       []string{"active_window"},
+			"active_window": map[string]any{"class": "firefox", "title": "Docs"},
+		},
+	})
+	_, noWsHC, err := ExtractInputText(noWsEnv)
+	if err != nil || noWsHC.ActiveWindow == nil || noWsHC.ActiveWindow.Workspace != "" {
+		t.Fatalf("expected active_window without workspace to succeed, got %+v err=%v", noWsHC, err)
+	}
+
+	// 4. Defensive UTF-8 cap on oversized fields (clipboard, ocr_text, active_window.*).
+	oversized := strings.Repeat("é", (maxServerContextFieldBytes/2)+10)
+	overEnv := NewEnvelope("t-over", "edge-rust/cli", PriorityNormal, map[string]any{
+		"text": "Analise",
+		"context": map[string]any{
+			"sources":   []string{"clipboard", "ocr", "active_window"},
+			"clipboard": oversized,
+			"ocr_text":  oversized,
+			"active_window": map[string]any{
+				"class":     oversized,
+				"title":     oversized,
+				"workspace": oversized,
+			},
+		},
+	})
+	_, overHC, err := ExtractInputText(overEnv)
+	if err != nil {
+		t.Fatalf("expected oversized valid UTF-8 to truncate, got %v", err)
+	}
+	for name, val := range map[string]string{
+		"clipboard": overHC.Clipboard,
+		"ocr_text":  overHC.OCRText,
+		"class":     overHC.ActiveWindow.Class,
+		"title":     overHC.ActiveWindow.Title,
+		"workspace": overHC.ActiveWindow.Workspace,
+	} {
+		if !overHC.IsTruncated() || len(val) > maxServerContextFieldBytes || !utf8.ValidString(val) {
+			t.Fatalf("%s failed UTF-8 cap: len=%d valid=%v trunc=%v", name, len(val), utf8.ValidString(val), overHC.IsTruncated())
+		}
+	}
+
+	if got, trunc := truncateUTF8Bytes("abc", 0); got != "" || !trunc {
+		t.Fatalf("expected truncateUTF8Bytes(abc, 0) = ('', true), got (%q, %v)", got, trunc)
+	}
+	if got, trunc := truncateUTF8Bytes(string([]byte{'a', 'z', 0x80, 'b'}), 2); got != "a" || !trunc {
+		t.Fatalf("expected invalid UTF-8 continuation byte to back up to rune start, got (%q, %v)", got, trunc)
+	}
+	if got, trunc := truncateUTF8Bytes("aé🚀z", 4); got != "aé" || !trunc {
+		t.Fatalf("expected multi-byte UTF-8 truncation at 'aé', got (%q, %v)", got, trunc)
+	}
+
+	// 5. Reject malformed, null, case-mismatched, and source-inconsistent context payloads.
+	invalidPayloads := []map[string]any{
+		{"text": "   ", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "ok"}},
+		{"text": "hi", "context": "bad"},
+		{"text": "hi", "context": map[string]any{}},
+		{"text": "hi", "context": map[string]any{"sources": []string{}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"webcam"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard", "clipboard"}, "clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "extra": true}},
+		{"text": "hi", "context": map[string]any{"SOURCES": []string{"clipboard"}, "clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "Clipboard": "x"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "ocr_text": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "truncated": nil}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "truncated": "yes"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "clipboard": "x", "ocr_text": "y"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": "bad"}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": []any{}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty", "title": "v", "workspace": nil}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty", "title": "v", "extra": 1}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"CLASS": "kitty", "title": "v"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": 123, "title": "v"}}},
+	}
+	for _, p := range invalidPayloads {
+		badEnv := NewEnvelope("t-bad", "edge-rust/cli", PriorityNormal, p)
+		if _, _, err := ExtractInputText(badEnv); err == nil {
+			t.Fatalf("expected ExtractInputText error for payload %+v", p)
 		}
 	}
 }

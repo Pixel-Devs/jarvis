@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::context::HostContext;
+
 pub const SUBJECT_INPUT_TEXT: &str = "jarvis.input.text";
 pub const SUBJECT_AGENT_RESPONSE: &str = "jarvis.agent.response";
 pub const SUBJECT_AGENT_CONFIRM: &str = "jarvis.agent.confirm";
@@ -31,10 +33,26 @@ pub struct Envelope {
     pub payload: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTextPayload {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<HostContext>,
+}
+
 impl Envelope {
     pub fn new_input_text(text: &str) -> Self {
+        Self::new_input_text_with_context(text, None)
+    }
+
+    pub fn new_input_text_with_context(text: &str, context: Option<HostContext>) -> Self {
         let mut payload = Map::new();
         payload.insert("text".to_string(), Value::String(text.to_string()));
+        if let Some(ctx) = context {
+            if let Ok(value) = serde_json::to_value(ctx) {
+                payload.insert("context".to_string(), value);
+            }
+        }
         Self {
             trace_id: Uuid::now_v7().to_string(),
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -360,6 +378,79 @@ pub fn parse_agent_confirm(bytes: &[u8]) -> Result<ConfirmRequest, String> {
         timeout_sec,
         summary,
     })
+}
+
+#[allow(dead_code)]
+pub fn parse_input_text(bytes: &[u8]) -> Result<(Envelope, InputTextPayload), String> {
+    let env: Envelope = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid input.text JSON: {err}"))?;
+
+    let text = env
+        .payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "input.text missing non-empty payload.text".to_string())?
+        .to_string();
+
+    let context = match env.payload.get("context") {
+        None => None,
+        Some(Value::Null) => {
+            return Err("input.text payload.context must be an object, not null".to_string());
+        }
+        Some(value) => {
+            let ctx_obj = value
+                .as_object()
+                .ok_or_else(|| "input.text payload.context must be an object".to_string())?;
+            for (k, v) in ctx_obj {
+                if v.is_null() {
+                    return Err(format!("input.text payload.context.{k} must not be null"));
+                }
+            }
+            if let Some(win_val) = ctx_obj.get("active_window") {
+                let win_obj = win_val.as_object().ok_or_else(|| {
+                    "input.text payload.context.active_window must be an object".to_string()
+                })?;
+                for (k, v) in win_obj {
+                    if v.is_null() {
+                        return Err(format!(
+                            "input.text payload.context.active_window.{k} must not be null"
+                        ));
+                    }
+                }
+            }
+            let ctx: HostContext = serde_json::from_value(value.clone())
+                .map_err(|err| format!("input.text invalid payload.context: {err}"))?;
+            if ctx.sources.is_empty() {
+                return Err("input.text payload.context.sources must not be empty".to_string());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(ctx.sources.len());
+            for src in &ctx.sources {
+                if !seen.insert(*src) {
+                    return Err(format!(
+                        "input.text payload.context.sources contains duplicate entry: {:?}",
+                        src
+                    ));
+                }
+            }
+            let has_clip = seen.contains(&crate::context::ContextSource::Clipboard);
+            let has_win = seen.contains(&crate::context::ContextSource::ActiveWindow);
+            let has_ocr = seen.contains(&crate::context::ContextSource::Ocr);
+            if has_clip != ctx.clipboard.is_some()
+                || has_win != ctx.active_window.is_some()
+                || has_ocr != ctx.ocr_text.is_some()
+            {
+                return Err(
+                    "input.text payload.context fields must match payload.context.sources"
+                        .to_string(),
+                );
+            }
+            Some(ctx)
+        }
+    };
+
+    Ok((env, InputTextPayload { text, context }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,5 +843,82 @@ mod tests {
             "payload": {"target_trace_id": "", "reason": "barge_in"}
         }"#;
         assert!(parse_agent_cancel(bad_cancel).is_err());
+    }
+
+    #[test]
+    fn input_text_round_trip_with_and_without_context() {
+        use crate::context::{ActiveWindowContext, ContextSource};
+
+        let plain = Envelope::new_input_text("oi jarvis");
+        assert!(!plain.payload.contains_key("context"));
+        let plain_bytes = serde_json::to_vec(&plain).expect("serialize plain input.text");
+        let (decoded_env, decoded_payload) =
+            parse_input_text(&plain_bytes).expect("parse plain input.text");
+        assert_eq!(decoded_env.trace_id, plain.trace_id);
+        assert_eq!(decoded_payload.text, "oi jarvis");
+        assert!(decoded_payload.context.is_none());
+
+        let ctx = HostContext {
+            sources: vec![
+                ContextSource::Clipboard,
+                ContextSource::ActiveWindow,
+                ContextSource::Ocr,
+            ],
+            clipboard: Some("panic: nil pointer".to_string()),
+            active_window: Some(ActiveWindowContext {
+                class: "kitty".to_string(),
+                title: "jarvis".to_string(),
+                workspace: Some("1".to_string()),
+            }),
+            ocr_text: Some("ERROR 500".to_string()),
+            truncated: Some(true),
+        };
+        let with_ctx = Envelope::new_input_text_with_context("Explique", Some(ctx.clone()));
+        let ctx_bytes = serde_json::to_vec(&with_ctx).expect("serialize input.text with context");
+        let (_, parsed_ctx_payload) =
+            parse_input_text(&ctx_bytes).expect("parse input.text with context");
+        assert_eq!(parsed_ctx_payload.text, "Explique");
+        assert_eq!(parsed_ctx_payload.context, Some(ctx));
+
+        let invalid_ctx = br#"{
+            "trace_id": "t3",
+            "timestamp": "2026-12-26T01:00:00Z",
+            "source": "edge-rust/cli",
+            "priority": "normal",
+            "payload": {"text": "oi", "context": {"sources": []}}
+        }"#;
+        assert!(parse_input_text(invalid_ctx).is_err());
+
+        let unknown_ctx_field = br#"{
+            "trace_id": "t4",
+            "timestamp": "2026-12-26T01:00:00Z",
+            "source": "edge-rust/cli",
+            "priority": "normal",
+            "payload": {"text": "oi", "context": {"sources": ["clipboard"], "clipboard": "x", "extra": 1}}
+        }"#;
+        assert!(parse_input_text(unknown_ctx_field).is_err());
+
+        let none_ctx = Envelope::new_input_text_with_context("x", None);
+        assert!(!none_ctx.payload.contains_key("context"));
+
+        let invalid_cases: &[&[u8]] = &[
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"   "}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":null}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":"bad"}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard","clipboard"],"clipboard":"x"}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["webcam"]}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard"],"clipboard":null}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty"}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty","title":"v","workspace":null}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["active_window"],"active_window":{"class":"kitty","title":"v","extra":1}}}}"#,
+            br#"{"trace_id":"t","timestamp":"2026-12-26T01:00:00Z","source":"cli","priority":"normal","payload":{"text":"oi","context":{"sources":["clipboard"],"ocr_text":"wrong"}}}"#,
+        ];
+        for raw in invalid_cases {
+            assert!(
+                parse_input_text(raw).is_err(),
+                "expected parse_input_text error for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }
