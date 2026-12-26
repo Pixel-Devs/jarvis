@@ -2,7 +2,9 @@ package events
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDecodeAndValidate_Valid(t *testing.T) {
@@ -239,6 +241,98 @@ func TestExtractCancel(t *testing.T) {
 		env := NewEnvelope("evt-bad", "edge-rust/tui", PriorityHigh, payload)
 		if _, err := ExtractCancel(env); err == nil {
 			t.Fatalf("expected ExtractCancel error for payload %+v", payload)
+		}
+	}
+}
+
+func TestExtractInputText_WithAndWithoutContext(t *testing.T) {
+	// 1. Backward compatibility: missing context.
+	plain := NewEnvelope("t1", "edge-rust/cli", PriorityNormal, map[string]any{"text": "  hello  "})
+	text, hc, err := ExtractInputText(plain)
+	if err != nil {
+		t.Fatalf("expected valid plain input, got %v", err)
+	}
+	if text != "hello" || hc != nil {
+		t.Fatalf("unexpected plain extraction: text=%q hc=%+v", text, hc)
+	}
+	if len(hc.SourceList()) != 0 || hc.ByteLen() != 0 || hc.IsTruncated() {
+		t.Fatal("nil HostContext helpers must return empty/zero/false")
+	}
+
+	// 2. Explicit null context is also treated as absent.
+	nullCtx := NewEnvelope("t2", "ml-python/stt", PriorityNormal, map[string]any{"text": "voz", "context": nil, "language": "pt"})
+	text, hc, err = ExtractInputText(nullCtx)
+	if err != nil || text != "voz" || hc != nil {
+		t.Fatalf("expected null context to succeed cleanly, got text=%q hc=%+v err=%v", text, hc, err)
+	}
+
+	// 3. Full context round-trip.
+	raw := []byte(`{
+		"trace_id": "019af000-0000-7000-8000-000000000500",
+		"timestamp": "2026-12-26T01:00:00Z",
+		"source": "edge-rust/cli",
+		"priority": "normal",
+		"payload": {
+			"text": "Explique",
+			"context": {
+				"sources": ["clipboard", "active_window", "ocr"],
+				"clipboard": "abc",
+				"active_window": {"class": "kitty", "title": "vim", "workspace": "2"},
+				"ocr_text": "ERR",
+				"truncated": true
+			}
+		}
+	}`)
+	env, err := DecodeAndValidate(raw)
+	if err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	text, hc, err = ExtractInputText(env)
+	if err != nil {
+		t.Fatalf("ExtractInputText failed: %v", err)
+	}
+	if text != "Explique" || hc == nil {
+		t.Fatalf("unexpected text/hc: %q %+v", text, hc)
+	}
+	if hc.ByteLen() != len("abc")+len("kitty")+len("vim")+len("2")+len("ERR") {
+		t.Fatalf("unexpected ByteLen: %d", hc.ByteLen())
+	}
+	if !hc.IsTruncated() || len(hc.SourceList()) != 3 {
+		t.Fatalf("unexpected metadata: sources=%v truncated=%v", hc.SourceList(), hc.IsTruncated())
+	}
+
+	// 4. Defensive UTF-8 cap on oversized field.
+	oversized := strings.Repeat("é", (maxServerContextFieldBytes/2)+10)
+	overEnv := NewEnvelope("t-over", "edge-rust/cli", PriorityNormal, map[string]any{
+		"text": "Analise",
+		"context": map[string]any{
+			"sources":   []string{"clipboard"},
+			"clipboard": oversized,
+		},
+	})
+	_, overHC, err := ExtractInputText(overEnv)
+	if err != nil {
+		t.Fatalf("expected oversized valid UTF-8 to truncate, got %v", err)
+	}
+	if !overHC.IsTruncated() || len(overHC.Clipboard) > maxServerContextFieldBytes || !utf8.ValidString(overHC.Clipboard) {
+		t.Fatalf("expected valid UTF-8 truncation <= %d, got len=%d valid=%v trunc=%v",
+			maxServerContextFieldBytes, len(overHC.Clipboard), utf8.ValidString(overHC.Clipboard), overHC.IsTruncated())
+	}
+
+	// 5. Reject malformed context payloads.
+	invalidPayloads := []map[string]any{
+		{"text": "hi", "context": "bad"},
+		{"text": "hi", "context": map[string]any{}},
+		{"text": "hi", "context": map[string]any{"sources": []string{}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"webcam"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard", "clipboard"}}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"clipboard"}, "extra": true}},
+		{"text": "hi", "context": map[string]any{"sources": []string{"active_window"}, "active_window": map[string]any{"class": "kitty"}}},
+	}
+	for _, p := range invalidPayloads {
+		badEnv := NewEnvelope("t-bad", "edge-rust/cli", PriorityNormal, p)
+		if _, _, err := ExtractInputText(badEnv); err == nil {
+			t.Fatalf("expected ExtractInputText error for payload %+v", p)
 		}
 	}
 }
