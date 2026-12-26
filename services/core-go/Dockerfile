@@ -11,7 +11,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/jarvisd
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 jarvis
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 10001 jarvis
 
 COPY --from=builder /out/jarvisd /usr/local/bin/jarvisd
 COPY --from=builder /out/jarvis-mcp-docs /usr/local/bin/jarvis-mcp-docs

@@ -399,3 +399,174 @@ func TestExtractInputText_WithAndWithoutContext(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractProactiveEvent_ValidAndInvalid(t *testing.T) {
+	raw := []byte(`{
+		"trace_id": "019af000-0000-7000-8000-000000000901",
+		"timestamp": "2026-12-26T17:00:00Z",
+		"source": "integrations-ts/gmail",
+		"priority": "high",
+		"payload": {
+			"app": "gmail",
+			"event_type": "email.received",
+			"title": "Fatura vence hoje",
+			"body": "Favor conferir anexo.",
+			"sender": "financeiro@exemplo.com",
+			"priority": "urgent",
+			"metadata": {"thread_id": "t-42"}
+		}
+	}`)
+	env, err := DecodeAndValidate(raw)
+	if err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	ev, err := ExtractProactiveEvent("jarvis.events.in.gmail", env)
+	if err != nil {
+		t.Fatalf("ExtractProactiveEvent failed: %v", err)
+	}
+	if ev.App != "gmail" || ev.Priority != "urgent" || ev.Sender != "financeiro@exemplo.com" {
+		t.Fatalf("unexpected proactive event: %+v", ev)
+	}
+
+	// Empty body is permitted by schema.
+	emptyBodyEnv := NewEnvelope("t-empty", "n8n", PriorityLow, map[string]any{
+		"app":        "n8n",
+		"event_type": "cron.tick",
+		"title":      "Ping",
+		"body":       "",
+		"priority":   "low",
+	})
+	if _, err := ExtractProactiveEvent("jarvis.events.in.n8n", emptyBodyEnv); err != nil {
+		t.Fatalf("expected empty body to succeed, got %v", err)
+	}
+
+	badSubjects := []string{"jarvis.input.text", "jarvis.events.in.", "jarvis.events.in.   ", "jarvis.events.in.n8n..x", "jarvis.events.in.gmail"}
+	for _, subj := range badSubjects {
+		if _, err := ExtractProactiveEvent(subj, emptyBodyEnv); err == nil {
+			t.Fatalf("expected error for subject %q", subj)
+		}
+	}
+
+	// Sub-subject matching payload.app prefix is allowed.
+	if _, err := ExtractProactiveEvent("jarvis.events.in.n8n.webhook", emptyBodyEnv); err != nil {
+		t.Fatalf("expected sub-subject with matching app prefix to succeed, got %v", err)
+	}
+
+	// Control/bidi-only required fields and C1 controls must be rejected/stripped.
+	controlOnlyPayloads := []map[string]any{
+		{"app": "gmail", "event_type": "x", "title": "\u202e\x07\u009b", "body": "", "priority": "low"},
+		{"app": "\u202e\x00", "event_type": "x", "title": "t", "body": "", "priority": "low"},
+		{"app": "gmail", "event_type": "\x1b\u0085", "title": "t", "body": "", "priority": "low"},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": "", "priority": " urgent "},
+	}
+	for _, p := range controlOnlyPayloads {
+		badEnv := NewEnvelope("t-ctrl", "n8n", PriorityNormal, p)
+		if _, err := ExtractProactiveEvent("jarvis.events.in.gmail", badEnv); err == nil {
+			t.Fatalf("expected control/bidi/enum error for payload %+v", p)
+		}
+	}
+
+	invalidPayloads := []map[string]any{
+		{"event_type": "x", "title": "t", "body": "", "priority": "low"},
+		{"app": " ", "event_type": "x", "title": "t", "body": "", "priority": "low"},
+		{"app": "gmail", "event_type": "", "title": "t", "body": "", "priority": "low"},
+		{"app": "gmail", "event_type": "x", "title": " ", "body": "", "priority": "low"},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": 123, "priority": "low"},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": "", "priority": "critical"},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": "", "priority": "normal", "sender": nil},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": "", "priority": "normal", "metadata": nil},
+		{"app": "gmail", "event_type": "x", "title": "t", "body": "", "priority": "normal", "metadata": "bad"},
+	}
+	for _, p := range invalidPayloads {
+		badEnv := NewEnvelope("t-bad", "n8n", PriorityNormal, p)
+		if _, err := ExtractProactiveEvent("jarvis.events.in.gmail", badEnv); err == nil {
+			t.Fatalf("expected error for proactive payload %+v", p)
+		}
+	}
+}
+
+func TestExtractFocusCommand_AndNewAgentDigest(t *testing.T) {
+	setEnv := NewEnvelope("t-f1", "edge-rust/tui", PriorityNormal, map[string]any{
+		"action":       "set",
+		"enabled":      true,
+		"mode":         "manual",
+		"reason":       "deep\nwork\u202e",
+		"duration_min": float64(30),
+	})
+	cmd, err := ExtractFocusCommand(setEnv)
+	if err != nil {
+		t.Fatalf("ExtractFocusCommand failed: %v", err)
+	}
+	if cmd.Action != FocusActionSet || !cmd.HasEnabled || !cmd.Enabled || cmd.DurationMin != 30 {
+		t.Fatalf("unexpected FocusCommand: %+v", cmd)
+	}
+	if strings.ContainsAny(cmd.Reason, "\n\u202e") {
+		t.Fatalf("reason was not sanitized: %q", cmd.Reason)
+	}
+
+	digestCmdEnv := NewEnvelope("t-f2", "edge-rust/cli", PriorityNormal, map[string]any{
+		"action": "digest",
+		"mode":   "manual",
+	})
+	dcmd, err := ExtractFocusCommand(digestCmdEnv)
+	if err != nil || dcmd.Action != FocusActionDigest || dcmd.HasEnabled {
+		t.Fatalf("unexpected digest FocusCommand: %+v err=%v", dcmd, err)
+	}
+
+	invalidPayloads := []map[string]any{
+		{"mode": "manual"},
+		{"action": "pause", "mode": "manual"},
+		{"action": "toggle"},
+		{"action": "toggle", "mode": "schedule"},
+		{"action": "set", "mode": "manual"},
+		{"action": "set", "enabled": "true", "mode": "manual"},
+		{"action": "set", "enabled": nil, "mode": "manual"},
+		{"action": "toggle", "mode": "manual", "reason": nil},
+		{"action": "toggle", "mode": "manual", "duration_min": float64(-1)},
+		{"action": "toggle", "mode": "manual", "duration_min": float64(1.5)},
+		{"action": "toggle", "mode": "manual", "duration_min": "30"},
+		{"action": "toggle", "mode": "manual", "duration_min": nil},
+		{"action": "toggle", "mode": "manual", "duration_min": float64(maxFocusDurationMin + 1)},
+		{"action": "toggle", "mode": "manual", "duration_min": float64(1e30)},
+		{"action": " set ", "enabled": true, "mode": "manual"},
+		{"action": "toggle", "mode": " manual "},
+	}
+	for _, p := range invalidPayloads {
+		badEnv := NewEnvelope("t-bad", "edge-rust/tui", PriorityNormal, p)
+		if _, err := ExtractFocusCommand(badEnv); err == nil {
+			t.Fatalf("expected ExtractFocusCommand error for payload %+v", p)
+		}
+	}
+
+	// Verify NewAgentDigest round-trip and non-nil empty items slice.
+	emptyDigest := NewAgentDigest("t-d0", DigestPayload{
+		Kind:  DigestKindBatch,
+		Count: 0,
+		Items: nil,
+	})
+	data, err := json.Marshal(emptyDigest)
+	if err != nil {
+		t.Fatalf("marshal empty digest: %v", err)
+	}
+	if !strings.Contains(string(data), `"items":[]`) {
+		t.Fatalf("expected empty items array in JSON, got %s", string(data))
+	}
+	decoded, err := DecodeAndValidate(data)
+	if err != nil {
+		t.Fatalf("decode digest envelope: %v", err)
+	}
+	if decoded.Priority != PriorityNormal || decoded.Payload["model"] != "deterministic-fallback" {
+		t.Fatalf("unexpected decoded digest: %+v", decoded)
+	}
+
+	urgentDigest := NewAgentDigest("t-d1", DigestPayload{
+		Kind:    DigestKindUrgent,
+		Count:   1,
+		Summary: "[URGENTE] n8n: Alerta",
+		Items:   []DigestItem{{App: "n8n", Title: "Alerta", Priority: "urgent", Timestamp: "2026-12-26T17:00:00Z"}},
+		Model:   "deterministic-fallback",
+	})
+	if urgentDigest.Priority != PriorityHigh {
+		t.Fatalf("expected urgent_alert top-level priority=high, got %s", urgentDigest.Priority)
+	}
+}

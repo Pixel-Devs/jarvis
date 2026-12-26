@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -19,12 +21,33 @@ const (
 	SubjectAudioWake         = "jarvis.audio.wake"
 	SubjectAgentCancel       = "jarvis.agent.cancel"
 	SubjectSysStateCore      = "jarvis.sys.state.core-go"
+	SubjectEventsInPrefix    = "jarvis.events.in."
+	SubjectEventsInWildcard  = "jarvis.events.in.>"
+	SubjectSysFocus          = "jarvis.sys.focus"
+	SubjectAgentDigest       = "jarvis.agent.digest"
 
 	ContextSourceClipboard    = "clipboard"
 	ContextSourceActiveWindow = "active_window"
 	ContextSourceOCR          = "ocr"
 
+	FocusActionSet    = "set"
+	FocusActionToggle = "toggle"
+	FocusActionDigest = "digest"
+
+	FocusModeManual = "manual"
+	FocusModeAuto   = "auto"
+
+	DigestKindUrgent = "urgent_alert"
+	DigestKindBatch  = "digest"
+
 	maxServerContextFieldBytes = 256 * 1024
+	maxEventAppBytes           = 64
+	maxEventTypeBytes          = 128
+	maxEventTitleBytes         = 512
+	maxEventBodyBytes          = 8192
+	maxEventSenderBytes        = 256
+	maxFocusReasonBytes        = 128
+	maxFocusDurationMin        = 10080
 )
 
 // Priority represents the allowed priority levels in contracts/schemas/events.schema.json.
@@ -512,4 +535,291 @@ func isValidPriority(p Priority) bool {
 	default:
 		return false
 	}
+}
+
+func isValidProactivePriority(p string) bool {
+	switch p {
+	case "low", "normal", "high", "urgent":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBidiOrControl(r rune) bool {
+	if unicode.IsControl(r) {
+		return true
+	}
+	switch {
+	case r == 0x061C || r == 0x200E || r == 0x200F:
+		return true
+	case r >= 0x202A && r <= 0x202E:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeSingleLineField(s string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if isBidiOrControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
+	capped, _ := truncateUTF8Bytes(trimmed, maxBytes)
+	return strings.TrimSpace(capped)
+}
+
+// ProactiveEvent represents a validated jarvis.events.in.<app> notification.
+type ProactiveEvent struct {
+	TraceID   string
+	Timestamp string
+	App       string
+	EventType string
+	Title     string
+	Body      string
+	Sender    string
+	Priority  string
+	Metadata  map[string]any
+}
+
+// ExtractProactiveEvent validates a jarvis.events.in.<app> Envelope matching events.schema.json.
+func ExtractProactiveEvent(subject string, env Envelope) (ProactiveEvent, error) {
+	if !strings.HasPrefix(subject, SubjectEventsInPrefix) {
+		return ProactiveEvent{}, fmt.Errorf("invalid proactive event subject %q", truncateForErr(subject, 64))
+	}
+	suffix := strings.TrimPrefix(subject, SubjectEventsInPrefix)
+	if suffix == "" || strings.ContainsAny(suffix, " \t\r\n") {
+		return ProactiveEvent{}, fmt.Errorf("invalid proactive event subject %q", truncateForErr(subject, 64))
+	}
+	tokens := strings.Split(suffix, ".")
+	for _, tok := range tokens {
+		if tok == "" {
+			return ProactiveEvent{}, fmt.Errorf("invalid proactive event subject %q", truncateForErr(subject, 64))
+		}
+	}
+	subjectApp := tokens[0]
+
+	reqString := func(key string, allowEmpty bool, singleLine bool, maxBytes int) (string, error) {
+		raw, ok := env.Payload[key]
+		if !ok {
+			return "", fmt.Errorf("payload.%s is required", key)
+		}
+		val, ok := raw.(string)
+		if !ok {
+			return "", fmt.Errorf("payload.%s must be a string", key)
+		}
+		if singleLine {
+			val = sanitizeSingleLineField(val, maxBytes)
+		} else {
+			val, _ = truncateUTF8Bytes(val, maxBytes)
+		}
+		if !allowEmpty && strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("payload.%s must not be empty", key)
+		}
+		return val, nil
+	}
+
+	app, err := reqString("app", false, true, maxEventAppBytes)
+	if err != nil {
+		return ProactiveEvent{}, err
+	}
+	if app != subjectApp {
+		return ProactiveEvent{}, fmt.Errorf("payload.app %q does not match subject app %q", truncateForErr(app, 32), truncateForErr(subjectApp, 32))
+	}
+	eventType, err := reqString("event_type", false, true, maxEventTypeBytes)
+	if err != nil {
+		return ProactiveEvent{}, err
+	}
+	title, err := reqString("title", false, true, maxEventTitleBytes)
+	if err != nil {
+		return ProactiveEvent{}, err
+	}
+	body, err := reqString("body", true, false, maxEventBodyBytes)
+	if err != nil {
+		return ProactiveEvent{}, err
+	}
+	priority, err := reqString("priority", false, false, 16)
+	if err != nil {
+		return ProactiveEvent{}, err
+	}
+	if !isValidProactivePriority(priority) {
+		return ProactiveEvent{}, fmt.Errorf("invalid payload.priority %q: must be low, normal, high, or urgent", truncateForErr(priority, 24))
+	}
+
+	sender := ""
+	if rawSender, exists := env.Payload["sender"]; exists {
+		if rawSender == nil {
+			return ProactiveEvent{}, errors.New("payload.sender must not be null")
+		}
+		s, ok := rawSender.(string)
+		if !ok {
+			return ProactiveEvent{}, errors.New("payload.sender must be a string")
+		}
+		sender = sanitizeSingleLineField(s, maxEventSenderBytes)
+	}
+
+	var meta map[string]any
+	if rawMeta, exists := env.Payload["metadata"]; exists {
+		if rawMeta == nil {
+			return ProactiveEvent{}, errors.New("payload.metadata must not be null")
+		}
+		m, ok := rawMeta.(map[string]any)
+		if !ok {
+			return ProactiveEvent{}, errors.New("payload.metadata must be an object")
+		}
+		meta = m
+	}
+
+	return ProactiveEvent{
+		TraceID:   env.TraceID,
+		Timestamp: env.Timestamp,
+		App:       app,
+		EventType: eventType,
+		Title:     title,
+		Body:      body,
+		Sender:    sender,
+		Priority:  priority,
+		Metadata:  meta,
+	}, nil
+}
+
+// FocusCommand represents a validated jarvis.sys.focus payload.
+type FocusCommand struct {
+	Action      string
+	HasEnabled  bool
+	Enabled     bool
+	Mode        string
+	Reason      string
+	DurationMin int
+}
+
+// ExtractFocusCommand validates a jarvis.sys.focus Envelope matching events.schema.json.
+func ExtractFocusCommand(env Envelope) (FocusCommand, error) {
+	rawAction, ok := env.Payload["action"]
+	if !ok {
+		return FocusCommand{}, errors.New("payload.action is required")
+	}
+	action, ok := rawAction.(string)
+	if !ok {
+		return FocusCommand{}, errors.New("payload.action must be a string")
+	}
+	switch action {
+	case FocusActionSet, FocusActionToggle, FocusActionDigest:
+	default:
+		return FocusCommand{}, fmt.Errorf("invalid payload.action %q: must be set, toggle, or digest", truncateForErr(action, 24))
+	}
+
+	rawMode, ok := env.Payload["mode"]
+	if !ok {
+		return FocusCommand{}, errors.New("payload.mode is required")
+	}
+	mode, ok := rawMode.(string)
+	if !ok {
+		return FocusCommand{}, errors.New("payload.mode must be a string")
+	}
+	switch mode {
+	case FocusModeManual, FocusModeAuto:
+	default:
+		return FocusCommand{}, fmt.Errorf("invalid payload.mode %q: must be manual or auto", truncateForErr(mode, 24))
+	}
+
+	cmd := FocusCommand{
+		Action: action,
+		Mode:   mode,
+	}
+
+	if rawEnabled, exists := env.Payload["enabled"]; exists {
+		if rawEnabled == nil {
+			return FocusCommand{}, errors.New("payload.enabled must not be null")
+		}
+		enabled, ok := rawEnabled.(bool)
+		if !ok {
+			return FocusCommand{}, errors.New("payload.enabled must be a boolean")
+		}
+		cmd.HasEnabled = true
+		cmd.Enabled = enabled
+	}
+	if cmd.Action == FocusActionSet && !cmd.HasEnabled {
+		return FocusCommand{}, errors.New("payload.enabled is required when payload.action is set")
+	}
+
+	if rawReason, exists := env.Payload["reason"]; exists {
+		if rawReason == nil {
+			return FocusCommand{}, errors.New("payload.reason must not be null")
+		}
+		reason, ok := rawReason.(string)
+		if !ok {
+			return FocusCommand{}, errors.New("payload.reason must be a string")
+		}
+		cmd.Reason = sanitizeSingleLineField(reason, maxFocusReasonBytes)
+	}
+
+	if rawDur, exists := env.Payload["duration_min"]; exists {
+		if rawDur == nil {
+			return FocusCommand{}, errors.New("payload.duration_min must not be null")
+		}
+		durFloat, ok := rawDur.(float64)
+		if !ok || math.IsNaN(durFloat) || math.IsInf(durFloat, 0) || math.Trunc(durFloat) != durFloat {
+			return FocusCommand{}, errors.New("payload.duration_min must be an integer")
+		}
+		if durFloat < 0 || durFloat > float64(maxFocusDurationMin) {
+			return FocusCommand{}, fmt.Errorf("payload.duration_min must be between 0 and %d", maxFocusDurationMin)
+		}
+		cmd.DurationMin = int(durFloat)
+	}
+
+	return cmd, nil
+}
+
+// DigestItem represents a compact event summary entry inside jarvis.agent.digest.
+type DigestItem struct {
+	App       string `json:"app"`
+	Title     string `json:"title"`
+	Priority  string `json:"priority"`
+	Timestamp string `json:"timestamp"`
+}
+
+// DigestPayload represents the payload emitted on jarvis.agent.digest.
+type DigestPayload struct {
+	Kind    string
+	Count   int
+	Summary string
+	Items   []DigestItem
+	Model   string
+}
+
+// NewAgentDigest builds a schema-compliant jarvis.agent.digest Envelope.
+func NewAgentDigest(traceID string, p DigestPayload) Envelope {
+	priority := PriorityNormal
+	if p.Kind == DigestKindUrgent {
+		priority = PriorityHigh
+	}
+	items := make([]DigestItem, len(p.Items))
+	copy(items, p.Items)
+	summary := strings.TrimSpace(p.Summary)
+	if summary == "" {
+		summary = "Nenhuma notificação pendente no momento."
+	}
+	model := strings.TrimSpace(p.Model)
+	if model == "" {
+		model = "deterministic-fallback"
+	}
+	return NewEnvelope(traceID, "core-go/focus", priority, map[string]any{
+		"kind":    p.Kind,
+		"count":   p.Count,
+		"summary": summary,
+		"items":   items,
+		"model":   model,
+	})
 }

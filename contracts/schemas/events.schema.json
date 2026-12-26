@@ -74,7 +74,10 @@
       "properties": {
         "status": { "type": "string" },
         "service": { "type": "string" },
-        "uptime_sec": { "type": "integer", "minimum": 0 }
+        "uptime_sec": { "type": "integer", "minimum": 0 },
+        "focus_mode": { "type": "boolean" },
+        "focus_reason": { "type": "string" },
+        "pending_digest_count": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": true
     },
@@ -163,6 +166,69 @@
       "properties": {
         "text": { "type": "string", "minLength": 1 },
         "context": { "$ref": "#/$defs/HostContext" }
+      },
+      "additionalProperties": true
+    },
+    "EventsInPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.events.in.<app> (entrada proativa persistida no stream JetStream JARVIS_EVENTS_IN).",
+      "required": ["app", "event_type", "title", "body", "priority"],
+      "properties": {
+        "app": { "type": "string", "minLength": 1 },
+        "event_type": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "body": { "type": "string" },
+        "sender": { "type": "string" },
+        "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
+        "metadata": { "type": "object", "additionalProperties": true }
+      },
+      "additionalProperties": true
+    },
+    "SysFocusPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.sys.focus (edge-rust -> core-go) para alternar Focus Mode ou solicitar digest imediato.",
+      "required": ["action", "mode"],
+      "properties": {
+        "action": { "type": "string", "enum": ["set", "toggle", "digest"] },
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["manual", "auto"] },
+        "reason": { "type": "string" },
+        "duration_min": { "type": "integer", "minimum": 0, "maximum": 10080 }
+      },
+      "if": {
+        "properties": { "action": { "const": "set" } },
+        "required": ["action"]
+      },
+      "then": {
+        "required": ["enabled"]
+      },
+      "additionalProperties": true
+    },
+    "DigestItem": {
+      "type": "object",
+      "description": "Resumo estruturado de um evento incluído em jarvis.agent.digest.",
+      "required": ["app", "title", "priority", "timestamp"],
+      "properties": {
+        "app": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "AgentDigestPayload": {
+      "type": "object",
+      "description": "Payload de jarvis.agent.digest (core-go -> edge-rust) para alertas urgentes e digests agrupados.",
+      "required": ["kind", "count", "summary", "items", "model"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["urgent_alert", "digest"] },
+        "count": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string", "minLength": 1 },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DigestItem" }
+        },
+        "model": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": true
     }
