@@ -77,7 +77,21 @@
         "uptime_sec": { "type": "integer", "minimum": 0 },
         "focus_mode": { "type": "boolean" },
         "focus_reason": { "type": "string" },
-        "pending_digest_count": { "type": "integer", "minimum": 0 }
+        "pending_digest_count": { "type": "integer", "minimum": 0 },
+        "mcp_tools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "notes_root": { "type": "string" },
+        "webhook_ingest_enabled": { "type": "boolean" },
+        "ingest_allowed_apps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "n8n_connectors": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
       },
       "additionalProperties": true
     },

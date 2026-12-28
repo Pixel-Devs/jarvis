@@ -553,6 +553,10 @@ func isBidiOrControl(r rune) bool {
 	switch {
 	case r == 0x061C || r == 0x200E || r == 0x200F:
 		return true
+	case r >= 0x200B && r <= 0x200D:
+		return true
+	case r == 0xFEFF || r == 0x2028 || r == 0x2029:
+		return true
 	case r >= 0x202A && r <= 0x202E:
 		return true
 	case r >= 0x2066 && r <= 0x2069:
@@ -560,6 +564,24 @@ func isBidiOrControl(r rune) bool {
 	default:
 		return false
 	}
+}
+
+func sanitizeMultilineField(s string, maxBytes int) string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(normalized))
+	for _, r := range normalized {
+		if r == '\n' || r == '\t' {
+			b.WriteRune(r)
+			continue
+		}
+		if isBidiOrControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	capped, _ := truncateUTF8Bytes(b.String(), maxBytes)
+	return capped
 }
 
 func sanitizeSingleLineField(s string, maxBytes int) string {
@@ -622,7 +644,7 @@ func ExtractProactiveEvent(subject string, env Envelope) (ProactiveEvent, error)
 		if singleLine {
 			val = sanitizeSingleLineField(val, maxBytes)
 		} else {
-			val, _ = truncateUTF8Bytes(val, maxBytes)
+			val = sanitizeMultilineField(val, maxBytes)
 		}
 		if !allowEmpty && strings.TrimSpace(val) == "" {
 			return "", fmt.Errorf("payload.%s must not be empty", key)

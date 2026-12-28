@@ -431,6 +431,75 @@ def validate_events_schema() -> None:
         "sys state non-boolean focus_mode",
     )
     validate_sub(
+        "SysStatePayload",
+        {
+            "status": "ready",
+            "service": "integrations-ts",
+            "uptime_sec": 12,
+            "mcp_tools": ["list_connectors", "trigger_n8n_webhook"],
+            "notes_root": "/data/notes",
+            "webhook_ingest_enabled": True,
+            "ingest_allowed_apps": ["calendar", "gmail", "n8n", "whatsapp"],
+            "n8n_connectors": ["calendar_create", "gmail_send", "whatsapp_send"],
+        },
+        True,
+        "valid sys state for integrations-ts with V1.7 fields",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "webhook_ingest_enabled": "yes"},
+        False,
+        "sys state non-boolean webhook_ingest_enabled",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "mcp_tools": [""]},
+        False,
+        "sys state empty mcp_tools entry",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "n8n_connectors": "whatsapp_send"},
+        False,
+        "sys state non-array n8n_connectors",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "ingest_allowed_apps": [""]},
+        False,
+        "sys state empty ingest_allowed_apps entry",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "notes_root": 123},
+        False,
+        "sys state non-string notes_root",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "n8n_connectors": [""]},
+        False,
+        "sys state empty n8n_connectors entry",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "mcp_tools": None},
+        False,
+        "sys state null mcp_tools",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "ingest_allowed_apps": None},
+        False,
+        "sys state null ingest_allowed_apps",
+    )
+    validate_sub(
+        "SysStatePayload",
+        {"status": "ready", "service": "integrations-ts", "uptime_sec": 12, "webhook_ingest_enabled": None},
+        False,
+        "sys state null webhook_ingest_enabled",
+    )
+    validate_sub(
         "EventsInPayload",
         {
             "app": "gmail",
@@ -498,6 +567,62 @@ def validate_events_schema() -> None:
         False,
         "events in missing event_type",
     )
+    for v17_app, v17_type in (
+        ("n8n", "workflow.completed"),
+        ("whatsapp", "message.received"),
+        ("gmail", "email.received"),
+        ("calendar", "event.upcoming"),
+    ):
+        v17_payload = {
+            "app": v17_app,
+            "event_type": v17_type,
+            "title": f"Evento {v17_app}",
+            "body": "Corpo sintetico.",
+            "priority": "normal",
+        }
+        validate_sub("EventsInPayload", v17_payload, True, f"valid v1.7 events in {v17_app}")
+    validate_sub(
+        "EventsInPayload",
+        {"app": "whatsapp", "event_type": "message.received", "title": "Bad", "body": "x", "priority": "normal", "metadata": None},
+        False,
+        "events in null metadata",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "whatsapp", "event_type": "message.received", "title": "Bad", "body": "x", "priority": "normal", "metadata": ["arr"]},
+        False,
+        "events in array metadata",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "calendar", "event_type": "event.upcoming", "title": "Bad", "body": "x", "priority": None},
+        False,
+        "events in null priority",
+    )
+    validate_sub(
+        "EventsInPayload",
+        {"app": "n8n", "event_type": "workflow.failed", "title": "Bad", "body": None, "priority": "high"},
+        False,
+        "events in null body",
+    )
+    # Full envelope emitted by integrations-ts/webhook mapping urgent -> envelope high.
+    urgent_webhook_env = {
+        "trace_id": "019af000-0000-7000-8000-000000000099",
+        "timestamp": "2026-12-26T20:00:00.000Z",
+        "source": "integrations-ts/webhook",
+        "priority": "high",
+        "payload": {
+            "app": "gmail",
+            "event_type": "email.received",
+            "title": "Urgent alert",
+            "body": "Action needed.",
+            "sender": "alerts@example.com",
+            "priority": "urgent",
+            "metadata": {"source": "n8n"},
+        },
+    }
+    validate_sub(None, urgent_webhook_env, True, "valid v1.7 urgent webhook envelope")
+    validate_sub("EventsInPayload", urgent_webhook_env["payload"], True, "valid v1.7 urgent webhook payload")
     validate_sub(
         "SysFocusPayload",
         {"action": "set", "enabled": True, "mode": "manual", "reason": "deep work", "duration_min": 30},

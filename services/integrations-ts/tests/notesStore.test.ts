@@ -51,6 +51,11 @@ describe("NotesStore sandbox & operations", () => {
     await store.createNote("big.md", oversized);
     const content = await store.readNote("big.md");
     expect(content).toContain(`[truncated at ${MAX_READ_BYTES} bytes]`);
+
+    // Multi-byte content must not produce U+FFFD at the 32 KB cut.
+    await store.createNote("big-utf8.md", "A" + "€".repeat(Math.ceil(MAX_READ_BYTES / 3) + 50));
+    const utf8Content = await store.readNote("big-utf8.md");
+    expect(utf8Content).not.toContain("\uFFFD");
   });
 
   it("blocks path traversal, absolute paths, non-.md extensions, and symlink escapes", async () => {
@@ -74,7 +79,7 @@ describe("NotesStore sandbox & operations", () => {
 });
 
 describe("MCP SSE HTTP server", () => {
-  it("serves /healthz and exposes all 4 notes tools over SSE", async () => {
+  it("serves /healthz and exposes all 9 integrations tools over SSE", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "jarvis-mcp-sse-"));
     const store = await NotesStore.create(tmpDir);
     const srv = await startIntegrationsServer({ store, host: "127.0.0.1", port: 0 });
@@ -91,8 +96,18 @@ describe("MCP SSE HTTP server", () => {
       await client.connect(transport);
 
       const toolsRes = await client.listTools();
-      const names = toolsRes.tools.map((t) => t.name).sort();
-      expect(names).toEqual(["append_note", "create_note", "list_notes", "read_note"]);
+      const names = toolsRes.tools.map((t) => t.name);
+      expect(names).toEqual([
+        "append_note",
+        "create_calendar_event",
+        "create_note",
+        "list_connectors",
+        "list_notes",
+        "read_note",
+        "send_gmail_message",
+        "send_whatsapp_message",
+        "trigger_n8n_webhook",
+      ]);
 
       await client.callTool({
         name: "create_note",

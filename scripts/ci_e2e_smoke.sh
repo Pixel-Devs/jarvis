@@ -361,6 +361,17 @@ if [[ "$core_ready" != "1" ]]; then
   exit 1
 fi
 
+echo "[smoke] Verifying webhook ingestion fails closed (503) without WEBHOOK_INGEST_SECRET..."
+ingest_body="$TMP_DIR/ingest_503.json"
+ingest_status="$(curl -sS -o "$ingest_body" -w '%{http_code}' --connect-timeout 2 --max-time 5 \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"event_type":"ping","title":"Smoke","body":""}' \
+  "http://127.0.0.1:${INT_PORT}/webhooks/in/gmail")"
+if [[ "$ingest_status" != "503" ]] || ! grep -q "webhook ingestion disabled" "$ingest_body"; then
+  echo "[smoke] expected 503 webhook ingestion disabled, got status=$ingest_status body=$(cat "$ingest_body" 2>/dev/null)" >&2
+  exit 1
+fi
+
 echo "[smoke] Running Turn 1 (plain --once) and Turn 2 (--clip --win --once)..."
 NATS_URL="nats://127.0.0.1:${NATS_PORT}" AUDIO_PLAYBACK=false RESPONSE_TIMEOUT_SECS=30 \
   "$EDGE_BIN" --once "Ping CI smoke" >"$TMP_DIR/turn1.out" 2>"$TMP_DIR/turn1.err"
@@ -397,7 +408,19 @@ assert audit["request_count"] == 2, f"expected 2 requests, got {audit['request_c
 assert audit["prefix_byte_identical"] is True, "static [system + tools] prefix was not byte-identical"
 assert audit["include_usage_all_true"] is True, "stream_options.include_usage was not true on all requests"
 
-expected_tools = ["append_note", "create_note", "list_docs", "list_notes", "read_doc", "read_note"]
+expected_tools = [
+    "append_note",
+    "create_calendar_event",
+    "create_note",
+    "list_connectors",
+    "list_docs",
+    "list_notes",
+    "read_doc",
+    "read_note",
+    "send_gmail_message",
+    "send_whatsapp_message",
+    "trigger_n8n_webhook",
+]
 r1, r2 = audit["requests"][0], audit["requests"][1]
 for r in (r1, r2):
     assert r["auth_ok"] is True, "missing or invalid Authorization header"
@@ -430,5 +453,5 @@ for forbidden in ("CI_SMOKE_CLIP_SECRET", "ci-smoke-win", "1:ci", "sk-ci-smoke")
     assert forbidden not in raw_logs, f"core-go logs leaked sensitive token {forbidden!r}"
     assert forbidden not in t2_out and forbidden not in t2_err, f"edge-rust output leaked {forbidden!r}"
 
-print("[smoke] E2E assertions PASSED (prefix_byte_identical=true, 6 sorted tools, exact JSON logs, zero leaks)")
+print("[smoke] E2E assertions PASSED (prefix_byte_identical=true, 11 sorted tools, exact JSON logs, zero leaks)")
 EOF
