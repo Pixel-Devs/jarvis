@@ -47,7 +47,7 @@ export class NotesStore {
         total += bytesRead;
       }
       if (total > MAX_READ_BYTES) {
-        return `${buf.subarray(0, MAX_READ_BYTES).toString("utf8")}\n\n[truncated at ${MAX_READ_BYTES} bytes]`;
+        return `${trimUtf8Tail(buf.subarray(0, MAX_READ_BYTES)).toString("utf8")}\n\n[truncated at ${MAX_READ_BYTES} bytes]`;
       }
       return buf.subarray(0, total).toString("utf8");
     } finally {
@@ -220,7 +220,7 @@ export class NotesStore {
   private async assertInsideSandbox(dirPath: string): Promise<void> {
     const real = await fs.realpath(dirPath);
     if (real !== this.root && !real.startsWith(this.root + path.sep)) {
-      throw new Error(`path ${dirPath} escapes notes root via symlink`);
+      throw new Error("path escapes notes root via symlink");
     }
   }
 
@@ -238,6 +238,24 @@ export class NotesStore {
   private toRelPosix(fullPath: string): string {
     return path.relative(this.root, fullPath).split(path.sep).join("/");
   }
+}
+
+function trimUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let end = buf.length;
+  let cont = 0;
+  while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80 && cont < 3) {
+    end--;
+    cont++;
+  }
+  if (end === 0) return buf.subarray(0, 0);
+  const lead = buf[end - 1]!;
+  let expectedLen = 1;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else if ((lead & 0x80) !== 0) return buf.subarray(0, end - 1);
+  return buf.length - (end - 1) < expectedLen ? buf.subarray(0, end - 1) : buf;
 }
 
 function isEnoent(err: unknown): boolean {

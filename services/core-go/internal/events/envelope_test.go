@@ -483,6 +483,35 @@ func TestExtractProactiveEvent_ValidAndInvalid(t *testing.T) {
 			t.Fatalf("expected error for proactive payload %+v", p)
 		}
 	}
+
+	// Cross-language parity with integrations-ts webhookIngest.ts output shape.
+	for _, app := range []string{"n8n", "whatsapp", "gmail", "calendar"} {
+		wireJSON := []byte(`{
+			"trace_id": "019af000-0000-7000-8000-000000000999",
+			"timestamp": "2026-12-26T20:15:30.123Z",
+			"source": "integrations-ts/webhook",
+			"priority": "high",
+			"payload": {
+				"app": "` + app + `",
+				"event_type": "event.received",
+				"title": "Aviso ` + app + `",
+				"body": "Linha 1\u0000\u001b\u202e\r\nLinha 2\tOK",
+				"priority": "urgent",
+				"metadata": {"source": "webhook"}
+			}
+		}`)
+		decoded, decErr := DecodeAndValidate(wireJSON)
+		if decErr != nil {
+			t.Fatalf("decode webhookIngest shape for %s: %v", app, decErr)
+		}
+		ev, extErr := ExtractProactiveEvent("jarvis.events.in."+app, decoded)
+		if extErr != nil {
+			t.Fatalf("extract webhookIngest shape for %s: %v", app, extErr)
+		}
+		if ev.App != app || ev.Priority != "urgent" || ev.Body != "Linha 1\nLinha 2\tOK" {
+			t.Fatalf("unexpected sanitized event for %s: %+v", app, ev)
+		}
+	}
 }
 
 func TestExtractFocusCommand_AndNewAgentDigest(t *testing.T) {

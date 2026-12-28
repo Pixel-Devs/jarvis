@@ -13,12 +13,17 @@ import (
 )
 
 var toolAccessPolicy = map[string]agent.ToolAccess{
-	"list_docs":   agent.ToolReadOnly,
-	"read_doc":    agent.ToolReadOnly,
-	"list_notes":  agent.ToolReadOnly,
-	"read_note":   agent.ToolReadOnly,
-	"create_note": agent.ToolWrite,
-	"append_note": agent.ToolWrite,
+	"list_docs":             agent.ToolReadOnly,
+	"read_doc":              agent.ToolReadOnly,
+	"list_notes":            agent.ToolReadOnly,
+	"read_note":             agent.ToolReadOnly,
+	"list_connectors":       agent.ToolReadOnly,
+	"create_note":           agent.ToolWrite,
+	"append_note":           agent.ToolWrite,
+	"trigger_n8n_webhook":   agent.ToolWrite,
+	"create_calendar_event": agent.ToolWrite,
+	"send_gmail_message":    agent.ToolDestructive,
+	"send_whatsapp_message": agent.ToolDestructive,
 }
 
 // ClassifyTool enforces a fail-closed policy: unknown tools default to ToolDestructive.

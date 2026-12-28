@@ -42,9 +42,9 @@ services:
       - "127.0.0.1:4000:4000"
     volumes:
       - ./gateway/config.yaml:/app/config.yaml:ro
-    env_file:
-      - path: ../.env
-        required: false
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-jarvis-local-dev}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     depends_on:
       - ollama
     restart: unless-stopped
@@ -80,6 +80,14 @@ services:
       - HOST=0.0.0.0
       - NOTES_ROOT=/data/notes
       - NATS_URL=nats://nats:4222
+      - WEBHOOK_INGEST_SECRET=${WEBHOOK_INGEST_SECRET:-}
+      - INGEST_ALLOWED_APPS=${INGEST_ALLOWED_APPS-n8n,whatsapp,gmail,calendar}
+      - N8N_WEBHOOK_BASE_URL=${N8N_WEBHOOK_BASE_URL:-}
+      - N8N_ALLOWED_WEBHOOKS=${N8N_ALLOWED_WEBHOOKS:-}
+      - N8N_ALLOW_EXTERNAL_ORIGINS=${N8N_ALLOW_EXTERNAL_ORIGINS:-false}
+      - N8N_OUTBOUND_SECRET=${N8N_OUTBOUND_SECRET:-}
+      - N8N_TIMEOUT_MS=${N8N_TIMEOUT_MS:-10000}
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
     volumes:
       - ../notes:/data/notes
     depends_on:
