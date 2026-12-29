@@ -24,7 +24,9 @@ jobs:
           persist-credentials: false
 
       - name: Validate Docker Compose syntax
-        run: docker compose -f infra/docker-compose.yml config --quiet
+        run: |
+          docker compose -f infra/docker-compose.yml config --quiet
+          docker compose -f infra/docker-compose.homelab.yml config --quiet
 
       - name: Set up uv for contract validation
         uses: astral-sh/setup-uv@v5

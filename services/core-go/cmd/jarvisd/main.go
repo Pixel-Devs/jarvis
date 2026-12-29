@@ -77,18 +77,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	nc, err := nats.Connect(
-		cfg.NATSURL,
+	natsOpts := []nats.Option{
 		nats.Name("jarvis-core-go"),
 		nats.MaxReconnects(-1),
-		nats.ReconnectWait(2*time.Second),
+		nats.ReconnectWait(2 * time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			logger.Warn("nats disconnected", "error", err)
 		}),
 		nats.ReconnectHandler(func(c *nats.Conn) {
 			logger.Info("nats reconnected", "url", c.ConnectedUrl())
 		}),
-	)
+	}
+	if cfg.NATSAuthToken != "" {
+		natsOpts = append(natsOpts, nats.Token(cfg.NATSAuthToken))
+	}
+
+	nc, err := nats.Connect(cfg.NATSURL, natsOpts...)
 	if err != nil {
 		logger.Error("failed to connect to nats", "nats_url", cfg.NATSURL, "error", err)
 		os.Exit(1)
