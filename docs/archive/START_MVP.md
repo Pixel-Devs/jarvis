@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Documento Histórico (`v0.1.0-mvp`):** Este arquivo serviu como guia de inicialização do MVP. Para rodar e operar o Jarvis V1 (`v0.2.0`) atualmente, consulte [`README.md`](../../README.md) e [`docs/HOMELAB.md`](../HOMELAB.md).
+
 # START_MVP.md — Prompt de Inicialização para IA via Terminal
 
 Use este arquivo para iniciar o desenvolvimento do MVP do Jarvis com um agente de IA no terminal (Claude Code, Gemini CLI, Codex, OpenCode, Aider, etc.) dentro do VS Code.

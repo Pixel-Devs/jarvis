@@ -234,7 +234,10 @@ async def run() -> None:
     logger = setup_logger()
     cfg = Config.from_env()
 
-    nc = await nats.connect(cfg.nats_url, name="jarvis-ml-python")
+    nats_kwargs: dict[str, str] = {"name": "jarvis-ml-python"}
+    if cfg.nats_auth_token:
+        nats_kwargs["token"] = cfg.nats_auth_token
+    nc = await nats.connect(cfg.nats_url, **nats_kwargs)
     audio_store = AudioStore(max_items=cfg.audio_cache_max_items)
     stt = WhisperSTT(cfg.stt_model, cfg.stt_compute_type, cfg.model_cache_dir, cfg.stt_language)
     tts = PiperTTS(cfg.piper_voice, cfg.model_cache_dir)

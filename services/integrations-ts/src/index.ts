@@ -26,6 +26,7 @@ async function main(): Promise<void> {
   const host = process.env.HOST ?? "0.0.0.0";
   const notesRoot = process.env.NOTES_ROOT ?? "/data/notes";
   const natsUrl = (process.env.NATS_URL ?? "").trim();
+  const natsAuthToken = (process.env.NATS_AUTH_TOKEN ?? "").trim();
   const allowedHosts = (process.env.MCP_ALLOWED_HOSTS ?? "")
     .split(",")
     .map((h) => h.trim())
@@ -116,6 +117,7 @@ async function main(): Promise<void> {
         name: "jarvis-integrations-ts",
         maxReconnectAttempts: -1,
         reconnectTimeWait: 2000,
+        ...(natsAuthToken ? { token: natsAuthToken } : {}),
       });
       if (shuttingDown) {
         await conn.close().catch(() => {});

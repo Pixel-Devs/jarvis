@@ -7,7 +7,7 @@
 - [x] `ml-python`: STT (`faster-whisper`) + TTS (`Piper`/`Kokoro`) via gRPC + NATS.
 - [x] Logs estruturados com `trace_id` (UUIDv7) de ponta a ponta.
 
-## V1 (Uso Diário e Proatividade)
+## V1 (v0.2.0 — Concluído)
 - [x] **V1.1:** TTS em streaming por frase (`core-go` SSE + `SentenceSplitter`, `ml-python` fila por `seq`, `edge-rust` fila ordenada e `/stop`).
 - [x] **V1.1:** TUI completa em `ratatui` (`edge-rust --tui` / `just tui`) com painel de status ao vivo (`jarvis.sys.state.*`, heartbeats a cada 10s).
 - [x] **V1.3:** Wake Word local (`ort` + fallback `EnergyVad`/`VadFallbackWake`), *wake acknowledgment* local (bip ~120ms), *endpointing* por silêncio (`--handsfree` / `Ctrl+H`) e *barge-in* automático via `jarvis.agent.cancel`.
@@ -17,6 +17,7 @@
 - [x] **V1.6:** Focus Mode automático e Digest inteligente (stream `JARVIS_EVENTS_IN` no NATS JetStream, `Ack()` em 2 fases, resumo em `jarvis-local` com fallback determinístico, `Ctrl+F`/TUI e auto-detecção 100% opt-in).
 - [x] **V1.2:** Parallel Tool Calling (`ToolReadOnly` em paralelo preservando ordem) no `core-go`.
 - [x] **V1.4:** Prompt Caching nativo (prefixo estático determinístico `[system + tools]` no `core-go`, `drop_params: true` no LiteLLM e telemetria de `cached_tokens`, `cache_hit_ratio` e `ttft_ms`).
+- [x] **HomeLab 24/7 (`v0.2.0`):** Perfil Docker dedicado (`infra/docker-compose.homelab.yml`), NATS autenticado por token sem porta HTTP `8222` (`infra/nats/nats-server.homelab.conf`), suporte a `NATS_AUTH_TOKEN` nos 4 serviços e guia [docs/HOMELAB.md](HOMELAB.md).
 
 ## V2 (Escala, Blindagem e Inteligência Avançada)
 - [ ] Cache semântico (`messkan/prompt-cache`) e comandos determinísticos de Nível 0.

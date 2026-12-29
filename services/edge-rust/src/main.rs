@@ -192,6 +192,7 @@ fn print_usage() {
            jarvis-edge --help         Show this help message\n\n\
          ENV:\n  \
            NATS_URL                   NATS server URL (default: nats://127.0.0.1:4222)\n  \
+           NATS_AUTH_TOKEN            Optional NATS authentication token (used in HomeLab profile)\n  \
            ML_GRPC_URL                ml-python gRPC URL (default: http://127.0.0.1:50051)\n  \
            AUDIO_PLAYBACK             Play TTS audio over speakers (default: true)\n  \
            RESPONSE_TIMEOUT_SECS      Response timeout in seconds (default: 300)\n  \
@@ -766,6 +767,10 @@ async fn main() -> ExitCode {
 
     let nats_url =
         std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
+    let nats_auth_token = std::env::var("NATS_AUTH_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let grpc_url =
         std::env::var("ML_GRPC_URL").unwrap_or_else(|_| "http://127.0.0.1:50051".to_string());
     let playback_enabled = !matches!(
@@ -779,7 +784,15 @@ async fn main() -> ExitCode {
         .unwrap_or(300);
     let timeout = Duration::from_secs(timeout_secs);
 
-    let client = match async_nats::connect(&nats_url).await {
+    let connect_res = match nats_auth_token {
+        Some(token) => {
+            async_nats::ConnectOptions::with_token(token)
+                .connect(&nats_url)
+                .await
+        }
+        None => async_nats::connect(&nats_url).await,
+    };
+    let client = match connect_res {
         Ok(c) => c,
         Err(err) => {
             eprintln!("failed to connect to NATS at {nats_url}: {err}");

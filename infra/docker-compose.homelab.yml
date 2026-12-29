@@ -1,0 +1,132 @@
+name: jarvis-homelab
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    container_name: jarvis-nats
+    command: ["-c", "/etc/nats/nats-server.homelab.conf"]
+    ports:
+      - "${HOMELAB_BIND_IP:-127.0.0.1}:4222:4222" # Clientes (edge-rust local ou remoto via Tailscale/LAN)
+    environment:
+      - NATS_AUTH_TOKEN # Fail-closed: nats-server recusa iniciar se ausente
+    volumes:
+      - ./nats/nats-server.homelab.conf:/etc/nats/nats-server.homelab.conf:ro
+      - nats_data:/data
+    restart: unless-stopped
+
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    container_name: jarvis-ai-memory
+    ports:
+      - "127.0.0.1:8085:8085"
+    volumes:
+      - ../docs/ai-memory:/data/wiki
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: jarvis-ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_KEEP_ALIVE=5m
+      - OLLAMA_MAX_LOADED_MODELS=1
+    restart: unless-stopped
+
+  ai-gateway:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: jarvis-ai-gateway
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./gateway/config.yaml:/app/config.yaml:ro
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-jarvis-local-dev}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  ml-python:
+    build:
+      context: ..
+      dockerfile: services/ml-python/Dockerfile
+    container_name: jarvis-ml-python
+    ports:
+      - "${HOMELAB_BIND_IP:-127.0.0.1}:50051:50051" # gRPC streaming de áudio (edge-rust -> ml-python)
+    environment:
+      - NATS_URL=nats://nats:4222
+      - NATS_AUTH_TOKEN
+      - STT_MODEL=small         # faster-whisper int8 (leve em CPU)
+      - STT_LANGUAGE=pt
+      - TTS_ENGINE=piper        # ou kokoro
+      - PIPER_VOICE=pt_BR-faber-medium
+    volumes:
+      - ml_models:/root/.cache
+    depends_on:
+      - nats
+    restart: unless-stopped
+
+  integrations-ts:
+    build:
+      context: ../services/integrations-ts
+      dockerfile: Dockerfile
+    container_name: jarvis-integrations-ts
+    ports:
+      - "${HOMELAB_BIND_IP:-127.0.0.1}:3001:3001" # MCP SSE + Webhooks HTTP
+    environment:
+      - PORT=3001
+      - HOST=0.0.0.0
+      - NOTES_ROOT=/data/notes
+      - NATS_URL=nats://nats:4222
+      - NATS_AUTH_TOKEN
+      - WEBHOOK_INGEST_SECRET=${WEBHOOK_INGEST_SECRET:-}
+      - INGEST_ALLOWED_APPS=${INGEST_ALLOWED_APPS-n8n,whatsapp,gmail,calendar}
+      - N8N_WEBHOOK_BASE_URL=${N8N_WEBHOOK_BASE_URL:-}
+      - N8N_ALLOWED_WEBHOOKS=${N8N_ALLOWED_WEBHOOKS:-}
+      - N8N_ALLOW_EXTERNAL_ORIGINS=${N8N_ALLOW_EXTERNAL_ORIGINS:-false}
+      - N8N_OUTBOUND_SECRET=${N8N_OUTBOUND_SECRET:-}
+      - N8N_TIMEOUT_MS=${N8N_TIMEOUT_MS:-10000}
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
+    volumes:
+      - ../notes:/data/notes
+    depends_on:
+      - nats
+    restart: unless-stopped
+
+  core-go:
+    build:
+      context: ../services/core-go
+      dockerfile: Dockerfile
+    container_name: jarvis-core-go
+    environment:
+      - NATS_URL=nats://nats:4222
+      - NATS_AUTH_TOKEN
+      - AI_GATEWAY_URL=http://ai-gateway:4000/v1
+      - AI_GATEWAY_KEY=${LITELLM_MASTER_KEY:-sk-jarvis-local-dev}
+      - AI_GATEWAY_TIMEOUT_SEC=180
+      - JARVIS_MODE=${JARVIS_MODE:-read_only} # Trava segura por padrão; use read_write no .env para habilitar Approval Gates
+      - CONFIRM_TIMEOUT_SEC=${CONFIRM_TIMEOUT_SEC:-30}
+      - MAX_TOOL_ITERATIONS=6   # Circuit Breaker por trace_id
+      - TZ=${TZ:-UTC}
+      - FOCUS_SCHEDULE=${FOCUS_SCHEDULE:-}
+      - DIGEST_MODEL=${DIGEST_MODEL:-jarvis-local}
+      - DIGEST_TIMEOUT_SEC=${DIGEST_TIMEOUT_SEC:-20}
+      - MCP_DOCS_BIN=/usr/local/bin/jarvis-mcp-docs
+      - MCP_DOCS_ROOT=/data/docs
+      - MCP_INTEGRATIONS_URL=http://integrations-ts:3001/sse
+    volumes:
+      - ../docs:/data/docs:ro
+    depends_on:
+      - nats
+      - ai-gateway
+      - integrations-ts
+    restart: unless-stopped
+
+volumes:
+  nats_data:
+  ollama_data:
+  ml_models:

@@ -13,6 +13,7 @@ class Config:
     piper_voice: str
     model_cache_dir: str
     audio_cache_max_items: int
+    nats_auth_token: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -26,4 +27,5 @@ class Config:
             piper_voice=os.getenv("PIPER_VOICE", "en_US-lessac-medium"),
             model_cache_dir=os.getenv("MODEL_CACHE_DIR", "/root/.cache/jarvis-ml"),
             audio_cache_max_items=max(1, int(os.getenv("AUDIO_CACHE_MAX_ITEMS", "32"))),
+            nats_auth_token=os.getenv("NATS_AUTH_TOKEN", "").strip() or None,
         )

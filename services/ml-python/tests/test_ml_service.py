@@ -397,3 +397,16 @@ def test_grpc_transcribe_skips_cancelled_trace_before_and_during_stt():
         assert published == []
 
     asyncio.run(_run())
+
+
+def test_config_nats_auth_token(monkeypatch):
+    from jarvis_ml.config import Config
+
+    monkeypatch.delenv("NATS_AUTH_TOKEN", raising=False)
+    assert Config.from_env().nats_auth_token is None
+
+    monkeypatch.setenv("NATS_AUTH_TOKEN", "   ")
+    assert Config.from_env().nats_auth_token is None
+
+    monkeypatch.setenv("NATS_AUTH_TOKEN", "  secret-homelab-token  ")
+    assert Config.from_env().nats_auth_token == "secret-homelab-token"

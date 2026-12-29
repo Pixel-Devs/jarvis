@@ -26,6 +26,7 @@ var forbiddenDirectLLMHosts = map[string]struct{}{
 // Config holds runtime settings for the core-go daemon.
 type Config struct {
 	NATSURL            string
+	NATSAuthToken      string
 	AIGatewayURL       string
 	AIGatewayKey       string
 	Model              string
@@ -45,6 +46,7 @@ type Config struct {
 func Load() (Config, error) {
 	cfg := Config{
 		NATSURL:            envOrDefault("NATS_URL", "nats://nats:4222"),
+		NATSAuthToken:      strings.TrimSpace(os.Getenv("NATS_AUTH_TOKEN")),
 		AIGatewayURL:       strings.TrimRight(envOrDefault("AI_GATEWAY_URL", "http://ai-gateway:4000/v1"), "/"),
 		AIGatewayKey:       os.Getenv("AI_GATEWAY_KEY"),
 		Model:              envOrDefault("AI_MODEL", "jarvis-fast"),

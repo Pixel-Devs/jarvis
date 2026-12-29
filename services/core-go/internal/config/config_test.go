@@ -76,4 +76,13 @@ func TestLoad_FocusAndDigestSettings(t *testing.T) {
 	if err != nil || cfgDef.DigestTimeout != 20*time.Second || cfgDef.DigestModel != "custom-local" {
 		t.Fatalf("expected default DigestTimeout=20s and custom model, got %+v err=%v", cfgDef, err)
 	}
+	if cfgDef.NATSAuthToken != "" {
+		t.Fatalf("expected empty NATSAuthToken by default, got %q", cfgDef.NATSAuthToken)
+	}
+
+	t.Setenv("NATS_AUTH_TOKEN", "  homelab-secret-token  ")
+	cfgTok, err := Load()
+	if err != nil || cfgTok.NATSAuthToken != "homelab-secret-token" {
+		t.Fatalf("expected trimmed NATSAuthToken, got %q err=%v", cfgTok.NATSAuthToken, err)
+	}
 }
